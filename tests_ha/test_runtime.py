@@ -235,10 +235,55 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         singles = {d["entity"]: d for d in device_set["devices"] if d.get("entity")}
         self.assertEqual(
             singles["input_button.movie"]["commands"],
-            [{"name": "Press", "value": "press"}])
+            [{"name": "Movie", "value": "press"}])
         self.assertEqual(
             singles["script.goodnight"]["commands"],
-            [{"name": "Run", "value": "turn_on"}])
+            [{"name": "Good Night", "value": "turn_on"}])
+
+
+    def test_build_passes_the_saved_power_entity_override(self):
+        self.entry.data = {"ha_url": "http://ha", "webhook_id": "hook"}
+        self.entry.options = {"devices": [{
+            "device_id": "philips", "entities": [
+                "light.tv_ambilight", "media_player.philips_tv",
+                "remote.philips_tv", "switch.tv_ambilight_hue"],
+            "disabled_commands": [], "power_entity": "light.tv_ambilight"}]}
+        features = 128 | 256 | 1024 | 4 | 8 | 2048
+        members = [
+            Entity("light.tv_ambilight", "Philips TV Ambilight", True, 0,
+                   {"supported_color_modes": ["xy"]}, platform="philips_js"),
+            Entity("media_player.philips_tv", "Philips TV", True, features, {"source_list": []}, platform="philips_js"),
+            Entity("remote.philips_tv", "Philips TV", True, 0, {}, platform="philips_js"),
+            Entity("switch.tv_ambilight_hue", "Philips TV Ambilight Hue", True, 0, {}, platform="philips_js"),
+        ]
+        self.runtime.groups = lambda: [DeviceGroup("philips", "Philips TV", entities=list(members))]
+        self.runtime.entities = lambda: []
+        device_set = self.runtime._build()
+        spec = next(d for d in device_set["devices"] if d.get("key") == "media_player.philips_tv")
+        values = {c["name"]: c["value"] for c in spec["commands"]}
+        self.assertEqual(values["PowerOn"], "light.tv_ambilight:turn_on")
+
+    def test_entities_and_groups_carry_the_unprefixed_command_name(self):
+        reg = SimpleNamespace(
+            entity_id="button.sonos_bass", device_id="sonos", platform="template",
+            name=None, original_name="Bass Boost")
+        device = SimpleNamespace(name_by_user=None, name="Sonos",
+                                 manufacturer=None, model=None)
+        state = SimpleNamespace(state="unknown", attributes={}, name="Sonos Bass Boost")
+        hass = SimpleNamespace(states=Mock(get=lambda eid: state))
+        with patch("homeassistant.helpers.entity_registry.async_get", return_value=SimpleNamespace(async_get=lambda eid: reg)), \
+                patch("homeassistant.helpers.device_registry.async_get", return_value=SimpleNamespace(async_get=lambda did: device)), \
+                patch("homeassistant.helpers.entity_registry.async_entries_for_device", return_value=[reg]):
+            entry = SimpleNamespace(data={"ha_url": "http://ha", "webhook_id": "hook"},
+                                    options={"entities": ["button.sonos_bass"],
+                                             "devices": [{"device_id": "sonos", "entities": ["button.sonos_bass"]}]},
+                                    entry_id="test", async_create_background_task=lambda *a, **k: None)
+            with patch("custom_components.melodious.hub_client"), patch("custom_components.melodious.Store"):
+                runtime = MelodiousRuntime(hass, entry)
+            single = runtime.entities()[0]
+            self.assertEqual(single.command_name, "Bass Boost")
+            grouped = runtime.groups()[0].entities[0]
+            self.assertEqual(grouped.command_name, "Bass Boost")
 
     async def test_push_succeeds_with_hue_merged_device_and_single_script_after_recreate(self):
         # Issue #162 follow-up: after deleting/recreating the hub with an
@@ -444,3 +489,22 @@ class OptionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"step_id": "theater"})
         self.assertEqual(flow._pending_options["entities"], ["light.lamp"])
         self.assertEqual(flow._pending_options["devices"][0]["device_id"], "dev1")
+
+    async def test_review_step_saves_the_power_entity(self):
+        flow = MelodiousOptionsFlow()
+        flow._picked_devices = ["dev1"]
+        flow._picked_entities = ["light.lamp"]
+        flow.hass = SimpleNamespace(states=Mock(get=lambda _: SimpleNamespace(
+            name="TV", state="on", attributes={"supported_features": 128})))
+        device = SimpleNamespace(name_by_user="TV", name="TV", manufacturer=None, model=None)
+        entry = SimpleNamespace(entity_id=ENTITY, platform="webostv")
+        with patch.object(MelodiousOptionsFlow, "config_entry", new_callable=lambda: property(
+            lambda _: SimpleNamespace(options={}, runtime_data=None))), \
+                patch("homeassistant.helpers.device_registry.async_get", return_value=SimpleNamespace(
+                    async_get=lambda _: device)), \
+                patch("homeassistant.helpers.entity_registry.async_get", return_value=Mock()), \
+                patch("homeassistant.helpers.entity_registry.async_entries_for_device", return_value=[entry]), \
+                patch.object(flow, "async_create_entry", side_effect=lambda **kw: kw):
+            result = await flow.async_step_review({"entities_dev1": [ENTITY], "disabled_dev1": [],
+                                                   "power_dev1": ENTITY})
+        self.assertEqual(result["data"]["devices"][0]["power_entity"], ENTITY)

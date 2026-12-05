@@ -110,10 +110,10 @@ class CombinedSetTests(unittest.TestCase):
         self.assertEqual(sorted(singles), ["input_button.movie_time", "script.good_night"])
         self.assertEqual(
             singles["input_button.movie_time"]["commands"],
-            [{"name": "Press", "value": "press"}])
+            [{"name": "Movie Time", "value": "press"}])
         self.assertEqual(
             singles["script.good_night"]["commands"],
-            [{"name": "Run", "value": "turn_on"}])
+            [{"name": "Good Night", "value": "turn_on"}])
         assert_hub_accepts_mixed(self, device_set)
 
     def test_allowed_values_cover_both_shapes(self):

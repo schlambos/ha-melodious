@@ -147,8 +147,8 @@ class DeviceSetTests(unittest.TestCase):
         self.assertEqual(names("light.strip"), ["PowerOn", "PowerOff", "PowerToggle"])
         self.assertEqual(names("cover.blind"), ["Open", "Close"])
         self.assertNotIn("power", by_entity["cover.blind"])
-        self.assertEqual(names("script.movie"), ["Run"])
-        self.assertEqual(names("button.doorbell"), ["Press"])
+        self.assertEqual(names("script.movie"), ["Movie time"])
+        self.assertEqual(names("button.doorbell"), ["Doorbell"])
         self.assertNotIn("climate.hall", by_entity, "unsupported domain")
 
     def test_names_stay_unique_and_clear_of_other_hub_devices(self):
@@ -712,11 +712,18 @@ class AndroidTVADBTests(unittest.TestCase):
         self.assertEqual(values["PowerOn"], "media_player.shield:turn_on")
         assert_hub_accepts_v2(self, {"webhook": WEBHOOK, "devices": [spec]})
 
-    def test_unknown_remote_platform_is_ignored(self):
+    def test_unknown_remote_platform_gets_power_only_no_guessed_keys(self):
+        # An unknown remote's key names are not known; do not guess them.
+        # Its turn_on/turn_off services are domain-generic, so power only.
         spec, _ = merged_spec(
             [Entity("remote.harmony", "Harmony", True, 0, {}, platform="harmony")],
             name="Harmony", device_id="h")
-        self.assertIsNone(spec)
+        self.assertIsNotNone(spec)
+        values = {c["name"]: c["value"] for c in spec["commands"]}
+        self.assertEqual(values["PowerOn"], "remote.harmony:turn_on")
+        self.assertEqual(values["PowerOff"], "remote.harmony:turn_off")
+        self.assertEqual(spec["power"], {"on": "PowerOn", "off": "PowerOff"})
+        self.assertNotIn("DirectionUp", values)
 
 
 class SelectTests(unittest.TestCase):
@@ -1334,6 +1341,158 @@ class SkipReasonTests(unittest.TestCase):
         self.assertIsNotNone(self.skip("select_option:TV", "TV"))
         self.assertIsNone(self.skip("select_option:TV", "ARC"))
         self.assertIsNone(self.skip("select_option:TV", "TV", available=False))
+
+
+class FriendlyCommandNameTests(unittest.TestCase):
+    """HA#32: one-action buttons are named by their friendly name."""
+
+    def test_two_template_buttons_on_one_device_are_distinctly_named(self):
+        vs = Entity("media_player.sonos", "Sonos", True, TV_FEATURES,
+                    {"source_list": []}, platform="sonos")
+        members = [
+            vs,
+            Entity("button.sonos_bass", "Sonos Bass Boost", True, 0, {},
+                   command_name="Bass Boost"),
+            Entity("button.sonos_volume", "Sonos Volume Up", True, 0, {},
+                   command_name="Volume Up"),
+        ]
+        spec, _ = merged_spec(members, name="Sonos", device_id="sonos")
+        values = {c["name"]: c["value"] for c in spec["commands"]}
+        self.assertEqual(values["Bass Boost"], "button.sonos_bass:press")
+        self.assertEqual(values["Volume Up"], "button.sonos_volume:press")
+        self.assertNotIn("Press", values)
+        assert_hub_accepts_v2(self, {"webhook": WEBHOOK, "devices": [spec]})
+
+    def test_device_name_prefix_is_stripped_from_friendly_name(self):
+        vs = Entity("media_player.sonos", "Sonos", True, TV_FEATURES,
+                    {"source_list": []}, platform="sonos")
+        member = Entity("button.sonos_bass", "Sonos Bass Boost", True)
+        spec, _ = merged_spec([vs, member], name="Sonos", device_id="sonos")
+        values = {c["name"]: c["value"] for c in spec["commands"]}
+        self.assertIn("Bass Boost", values)
+        self.assertNotIn("Sonos Bass Boost", values)
+
+    def test_colliding_friendly_names_are_suffixed_deterministically(self):
+        members = [
+            Entity("button.a_boost", "Boost", True, 0, {}, command_name="Boost"),
+            Entity("button.b_boost", "Boost", True, 0, {}, command_name="Boost"),
+        ]
+        spec, _ = merged_spec(members, name="Sonos", device_id="sonos")
+        values = {c["name"]: c["value"] for c in spec["commands"]}
+        self.assertEqual(values["Boost"], "button.a_boost:press")
+        self.assertEqual(values["Boost 2"], "button.b_boost:press")
+        previous = {spec["key"]: spec}
+        again, _ = merged_spec(members, name="Sonos", device_id="sonos", previous=previous)
+        self.assertEqual(again, spec)
+
+    def test_script_and_scene_use_friendly_names(self):
+        members = [
+            Entity("script.good_night", "Good Night", True),
+            Entity("scene.movie_time", "Movie Time", True),
+        ]
+        spec, _ = merged_spec(members, name="Sonos", device_id="sonos")
+        values = {c["name"]: c["value"] for c in spec["commands"]}
+        self.assertEqual(values["Good Night"], "script.good_night:turn_on")
+        self.assertEqual(values["Movie Time"], "scene.movie_time:turn_on")
+
+    def test_empty_name_falls_back_to_the_entity_object_name(self):
+        member = Entity("button.night_mode", "button.night_mode", True)
+        spec, _ = merged_spec([member], name="Sonos", device_id="sonos")
+        values = {c["name"]: c["value"] for c in spec["commands"]}
+        self.assertIn("night mode", {k.lower() for k in values})
+
+    def test_existing_press_name_is_kept_not_renamed(self):
+        member = Entity("button.doorbell", "Doorbell", True)
+        prev_spec = {
+            "key": "button.doorbell", "name": "Sonos",
+            "entities": [{"alias": "button.doorbell", "entity": "button.doorbell"}],
+            "commands": [{"name": "Press", "value": "button.doorbell:press"}],
+        }
+        spec, _ = merged_spec([member], name="Sonos", device_id="sonos",
+                              previous={"button.doorbell": prev_spec})
+        values = {c["name"]: c["value"] for c in spec["commands"]}
+        self.assertEqual(values["Press"], "button.doorbell:press")
+        self.assertEqual(values["Doorbell"], "button.doorbell:press")
+
+
+class PowerPriorityTests(unittest.TestCase):
+    """HA#31: media_player, then remote, then a sole switch/light."""
+
+    def philips(self):
+        return [
+            Entity("light.tv_ambilight", "Philips TV Ambilight", True, 0,
+                   {"supported_color_modes": ["xy"]}, platform="philips_js"),
+            Entity("media_player.philips_tv", "Philips TV", True, TV_FEATURES,
+                   {"source_list": []}, platform="philips_js"),
+            Entity("remote.philips_tv", "Philips TV", True, 0, {},
+                   platform="philips_js"),
+            Entity("switch.tv_ambilight_hue", "Philips TV Ambilight Hue", True, 0, {},
+                   platform="philips_js"),
+        ]
+
+    def test_philips_like_device_chooses_the_media_player(self):
+        spec, _ = merged_spec(self.philips(), name="Philips TV", device_id="philips")
+        values = {c["name"]: c["value"] for c in spec["commands"]}
+        self.assertEqual(values["PowerOn"], "media_player.philips_tv:turn_on")
+        self.assertEqual(values["PowerOff"], "media_player.philips_tv:turn_off")
+        self.assertEqual(spec["power"], {"on": "PowerOn", "off": "PowerOff"})
+        assert_hub_accepts_v2(self, {"webhook": WEBHOOK, "devices": [spec]})
+
+    def test_remote_wins_over_ambilight_when_there_is_no_media_player(self):
+        members = [
+            Entity("light.tv_ambilight", "Philips TV Ambilight", True, 0,
+                   {"supported_color_modes": ["xy"]}, platform="philips_js"),
+            Entity("remote.philips_tv", "Philips TV", True, 0, {},
+                   platform="philips_js"),
+        ]
+        spec, _ = merged_spec(members, name="Philips TV", device_id="philips")
+        values = {c["name"]: c["value"] for c in spec["commands"]}
+        self.assertEqual(values["PowerOn"], "remote.philips_tv:turn_on")
+
+    def test_a_lone_switch_still_provides_power(self):
+        spec, _ = merged_spec([Entity("switch.lamp", "Lamp", True)],
+                              name="Lamp", device_id="lamp")
+        values = {c["name"]: c["value"] for c in spec["commands"]}
+        self.assertEqual(values["PowerOn"], "switch.lamp:turn_on")
+        self.assertEqual(spec["power"], {"on": "PowerOn", "off": "PowerOff"})
+
+    def test_user_override_picks_the_ambilight(self):
+        device_set, _ = devices.build_merged_set(
+            WEBHOOK, [group("philips", "Philips TV", self.philips())], {}, {}, {},
+            power_entities={"philips": "light.tv_ambilight"})
+        spec = device_set["devices"][0]
+        values = {c["name"]: c["value"] for c in spec["commands"]}
+        self.assertEqual(values["PowerOn"], "light.tv_ambilight:turn_on")
+        self.assertEqual(values["PowerOff"], "light.tv_ambilight:turn_off")
+        assert_hub_accepts_v2(self, {"webhook": WEBHOOK, "devices": [spec]})
+
+
+class WebOSRestartTests(unittest.TestCase):
+    """HA#29: an off/unavailable LG webOS TV must keep its last inputs."""
+
+    def test_off_or_unavailable_lg_never_repushes_without_its_inputs(self):
+        first, _ = merged_spec([lg_tv(source_list=["Living Room TV", "Netflix"])],
+                               name="LG webOS TV OLED65C4PUA", device_id="lg")
+        previous = {first["key"]: first}
+        variants = []
+        for state, available, sources in (("off", True, []), ("off", True, None),
+                                          ("unavailable", False, [])):
+            entity = lg_tv(source_list=sources)
+            entity.state = state
+            entity.available = available
+            entity.webos_inputs = None
+            variants.append(entity)
+        for entity in variants:
+            with self.subTest(state=entity.state, available=entity.available):
+                second, _ = merged_spec([entity], name="LG webOS TV OLED65C4PUA",
+                                        device_id="lg", previous=previous)
+                self.assertEqual(second, first)
+
+    def test_v1_off_player_keeps_its_inputs(self):
+        first = devices.build_device_set(WEBHOOK, [tv()])
+        previous = {d["entity"]: d for d in first["devices"]}
+        off = tv(source_list=None)
+        self.assertEqual(devices.build_device_set(WEBHOOK, [off], previous), first)
 
 
 if __name__ == "__main__":

@@ -94,20 +94,21 @@ If you previously added the Cast twin as its own entity device, remove it from a
 | Domain | Commands |
 |---|---|
 | `media_player` | PowerOn, PowerOff, VolumeUp, VolumeDown, Mute, Play, Pause, PlayPause, Stop, SkipForward, SkipBack (as supported), and `Input <source>` for each source (a webOS TV splits inputs and `App <name>`) |
-| `remote` | navigation for `androidtv_remote`/`androidtv`: DirectionUp/Down/Left/Right, Select, Back, Home, Menu, digits and colour keys where the key table has them |
+| `remote` | navigation for `androidtv_remote`/`androidtv`: DirectionUp/Down/Left/Right, Select, Back, Home, Menu, digits and colour keys where the key table has them; otherwise PowerOn/PowerOff |
 | `select` | `Input <option>` for each option, routed to `select.select_option` (AVR source selectors) |
 | `light` | PowerOn, PowerOff, PowerToggle; BrightnessUp/Down when dimmable |
 | `switch`, `input_boolean` | PowerOn, PowerOff, PowerToggle |
 | `fan` | as `switch`, plus SpeedUp, SpeedDown |
 | `cover` | Open, Close, Stop |
-| `script`, `scene` | Run / Activate |
-| `button`, `input_button` | Press |
+| `script`, `scene`, `button`, `input_button` | one command named by the entity's friendly name (without the device-name prefix), e.g. `Good Night`, `Bass Boost` |
+
+- **Power:** a merged device picks its power entity as media player, then remote, then a switch or light only when it is the device's only power-capable entity. Configure still lets you pick the power entity per device; empty means automatic. This keeps a TV's Ambilight or screen switches from becoming its power switch.
 
 - **When it updates the hub:** the device list goes to the hub on every start, when the options change, and when an entity's device would change. The hub saves nothing for an unchanged list.
 - **A device keeps every command and input it had**, so a player that's switched off never loses inputs that an activity uses. A v1 entity device migrating to a merged device keeps its old commands, now routed through the entity alias.
 - **Limits:** 64 devices per push (merged devices claim slots before single entities), 32 entities per merged device, and 128 commands and 32 inputs per device. Apps are last, so a 128-command trim drops apps first and reports the reason in the review step and the log. True inputs are preferred over apps.
 - **Long values:** a value must fit 96 characters. A long entity ID or a long app name makes the builder use a stable short alias (`e<8hex>`) for that entity.
-- **Accented names:** command and device names sent to the hub are transliterated to plain ASCII (`Input Détente` becomes `Input Detente`), so they survive the hub's name rules. An upgrade never repoints an existing button: a name the hub already has keeps the action it already runs.
+- **Accented names:** command and device names sent to the hub are transliterated to plain ASCII (`Input Détente` becomes `Input Detente`), so they survive the hub's name rules. An upgrade never repoints an existing button: a name the hub already has keeps the action it already runs. A former `Press`, `Run` or `Activate` stays as an alias beside the new friendly name, so existing mappings keep working.
 - **On a Harmony Touch, each device gets its own screen**: Devices, then the device. The hub builds it from the device's commands. A command named like a hard key goes on that key (VolumeUp, Mute, Play, Menu, Back, Select…), and every other command is an on-screen button. The screen follows the device when its commands change. This needs a Melodious hub with Touch device screens (`POST /api/device-screen`); an older hub adds the device without a screen.
 - **Unticking an entity or device** in Configure takes its device and its Touch screen off the hub, unless an activity or button still uses it. In that case the rest of the sync still goes through, the hub keeps the device, and Home Assistant shows a persistent notification naming each kept device and what still uses it; remove it from its activities and buttons on the hub, and the next push deletes it (and clears the notification).
 - **Removing the integration** leaves the hub's devices where they are, so re-adding it picks up where it left off. Untick everything in Configure first if you want them gone.

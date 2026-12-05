@@ -44,6 +44,13 @@ MAX_INPUTS = 32
 MAX_NAME = 64
 MAX_VALUE = 96
 
+# These domains expose one action per entity, so the command is named after
+# the entity rather than after the service it calls.
+_LABEL_COMMAND_DOMAINS = frozenset({"button", "input_button", "script", "scene"})
+# Simple on/off entities. One of these is only a power entity when it is the
+# device's sole power-capable entity; a TV's Ambilight is not its power switch.
+_POWER_FALLBACK_DOMAINS = frozenset({"light", "switch", "input_boolean", "fan"})
+
 # Feature bits, as Home Assistant defines them.
 MP_PAUSE = 1
 MP_VOLUME_SET = 4
@@ -109,6 +116,7 @@ _ACTIONS: dict[str, dict[str, tuple[str, dict[str, Any]]]] = {
     },
     "script": {"turn_on": ("turn_on", {})},
     "scene": {"turn_on": ("turn_on", {})},
+    "remote": {"turn_on": ("turn_on", {}), "turn_off": ("turn_off", {})},
     "button": {"press": ("press", {})},
     "input_button": {"press": ("press", {})},
 }
@@ -127,6 +135,9 @@ class Entity:
     device_id: str | None = None
     platform: str | None = None
     state: str | None = None
+    # The entity's own name, without the device-name prefix HA adds to
+    # friendly_name when the entity belongs to a device.
+    command_name: str | None = None
     # Allowlisted webOS observations, never raw service responses.
     webos_inputs: list[dict[str, Any]] | None = None
     webos_theater: dict[str, Any] | None = None
@@ -207,6 +218,39 @@ def _prefixed_command_name(prefix: str, label: str, taken: set[str]) -> str:
 def input_command_name(label: str, taken: set[str]) -> str:
     """A source's command name, from its label ("Input HDMI 1")."""
     return _prefixed_command_name("Input", label, taken)
+
+
+def _label_command_name(label: str, taken: set[str]) -> str:
+    """A command name from a friendly label, kept unique and ASCII-safe."""
+    cleaned = " ".join(re.sub(r"[^A-Za-z0-9 _.+-]", "", _transliterate_ascii(label)).split())
+    base = cleaned.strip()[:44].rstrip() or "Command"
+    name, suffix = base, 2
+    while name.lower() in taken:
+        name = f"{base} {suffix}"
+        suffix += 1
+    return name
+
+
+def _entity_object_name(entity_id: str) -> str:
+    """The object part of an entity ID, as a readable fallback label."""
+    return entity_id.split(".", 1)[-1].replace("_", " ")
+
+
+def _entity_command_label(entity: Entity, device_name: str | None = None) -> str:
+    """A one-action entity's friendly name, without its device-name prefix.
+
+    Home Assistant builds an entity's friendly name from the device name plus
+    its own name. The runtime passes the own name as ``command_name``; the
+    fallback also handles a caller that only has the combined friendly name.
+    """
+    label = clean_label(entity.command_name) or clean_label(entity.name)
+    if label and label.casefold() == entity.entity_id.casefold():
+        label = ""
+    device = clean_label(device_name)
+    if label and device and label.casefold() != device.casefold() \
+            and label.casefold().startswith(device.casefold() + " "):
+        label = label[len(device):].strip()
+    return label or clean_label(_entity_object_name(entity.entity_id))
 
 
 def _is_input_source(label: str) -> bool:
@@ -358,7 +402,9 @@ def _merge(current: dict, previous: dict | None) -> dict:
     return merged
 
 
-def _legacy_commands_for(entity: Entity) -> tuple[list[tuple[str, str]], dict | None, list[dict]]:
+def _legacy_commands_for(
+    entity: Entity, device_name: str | None = None
+) -> tuple[list[tuple[str, str]], dict | None, list[dict]]:
     """The v1 domain-only profile. Kept byte-for-byte in behaviour so an
     existing entity device does not change when the integration upgrades."""
     domain, features = entity.domain, entity.supported_features
@@ -416,6 +462,17 @@ def _legacy_commands_for(entity: Entity) -> tuple[list[tuple[str, str]], dict | 
         add("Run" if domain == "script" else "Activate", "turn_on")
     elif domain in ("button", "input_button"):
         add("Press", "press")
+    elif domain == "remote":
+        add("PowerOn", "turn_on")
+        add("PowerOff", "turn_off")
+
+    if domain in _LABEL_COMMAND_DOMAINS and commands:
+        # One-action entities are named by their friendly name (HA#32), not
+        # by the service they call. Uniqueness within the device is handled
+        # by the caller (merge_device) and by _merge against previous names.
+        label = _entity_command_label(entity, device_name)
+        value = commands[0][1]
+        commands = [(_label_command_name(label, set()), value)]
 
     names = {name for name, _ in commands}
     if {"PowerOn", "PowerOff"} <= names:
@@ -668,7 +725,7 @@ def _select_commands(entity: Entity) -> tuple[list[tuple[str, str]], dict | None
 
 
 def _commands_for(
-    entity: Entity, merged: bool = False
+    entity: Entity, merged: bool = False, device_name: str | None = None
 ) -> tuple[list[tuple[str, str]], dict | None, list[dict]]:
     """(commands as (name, value), power, inputs) for one entity.
 
@@ -681,17 +738,18 @@ def _commands_for(
             return _webostv_media_player(entity)
         if merged and platform in ("androidtv_remote", "androidtv", "cast"):
             return _tv_media_player(entity)
-        return _legacy_commands_for(entity)
+        return _legacy_commands_for(entity, device_name)
     if domain == "remote":
         if platform == "androidtv_remote":
             return _androidtv_remote_remote(entity)
         if platform == "androidtv":
             return _androidtv_adb_remote(entity)
-        # An unknown remote's key names are not known; do not guess.
-        return [], None, []
+        # An unknown remote's key names are not known; do not guess them.
+        # Its turn_on/turn_off services are domain-generic, so power only.
+        return _legacy_commands_for(entity, device_name)
     if domain == "select":
         return _select_commands(entity)
-    return _legacy_commands_for(entity)
+    return _legacy_commands_for(entity, device_name)
 
 
 def device_spec(entity: Entity, name: str) -> dict | None:
@@ -844,6 +902,7 @@ def merge_device(
     previous: dict | None = None,
     disabled_commands: set[str] | None = None,
     warnings: list[str] | None = None,
+    power_entity: str | None = None,
 ) -> dict | None:
     """One v2 device spec from a device group's entities.
 
@@ -856,23 +915,41 @@ def merge_device(
     disabled = {n.lower() for n in disabled_commands or ()}
     commands: list[tuple[str, str]] = []
     seen: set[str] = set()
-    power = None
     inputs: list[dict] = []
     entities_table: list[dict] = []
+    # Power candidates (HA#31): media_player, then remote, then a
+    # switch/light only when it is the sole power-capable entity.
+    power_candidates: list[dict] = []
+    power_capable_count = 0
     # An alias never grows back: a TV that's off reports a short source list,
     # but its earlier long app commands still have to fit beside the alias.
     previous_alias = {item.get("entity"): item.get("alias")
                       for item in (previous or {}).get("entities") or []}
     v1_actions = ([str(c.get("value", "")) for c in (previous or {}).get("commands") or []]
                   if previous and previous.get("entity") and not previous.get("entities") else [])
-    for entity in sorted(group.entities, key=lambda e: e.entity_id):
+
+    def _power_rank(e: Entity) -> int:
+        if e.domain == "media_player":
+            return 0
+        if e.domain == "remote":
+            return 1
+        return 2
+
+    ordered = sorted(group.entities,
+                     key=lambda e: (_power_rank(e), e.entity_id))
+    if power_entity and any(e.entity_id == power_entity for e in ordered):
+        ordered = sorted(ordered,
+                         key=lambda e: (0 if e.entity_id == power_entity else 1,
+                                        _power_rank(e), e.entity_id))
+    for entity in ordered:
         if not _ENTITY_RE.match(entity.entity_id) or entity.domain not in SUPPORTED_DOMAINS:
             continue
         alias = previous_alias.get(entity.entity_id) or entity.entity_id
         if len(alias) > 64:
             alias = _short_alias(entity.entity_id)
         entities_table.append({"alias": alias, "entity": entity.entity_id})
-        names, entity_power, entity_inputs = _commands_for(entity, merged=True)
+        names, entity_power, entity_inputs = _commands_for(
+            entity, merged=True, device_name=group.name)
         if not names:
             continue
         actions = [action for _, action in names]
@@ -885,22 +962,54 @@ def merge_device(
             entities_table[-1]["alias"] = alias
         if not entity.available:
             continue
+        if entity_power:
+            power_capable_count += 1
+        emitted_start = len(commands)
         for name, action in names:
-            if name.lower() in seen or name.lower() in disabled:
+            if name.lower() in disabled:
                 continue
             value = f"{alias}:{action}"
             if not _value_ok(value):
                 continue
-            seen.add(name.lower())
-            commands.append((name, value))
-        if entity_power and power is None:
-            on = next((n for n, _ in commands if n == entity_power.get("on")), None)
-            off = next((n for n, _ in commands if n == entity_power.get("off")), None)
-            toggle = next((n for n, _ in commands if n == entity_power.get("toggle")), None)
+            out_name = name
+            if out_name.lower() in seen:
+                # Canonical names: first wins. Friendly one-action names
+                # (HA#32) must stay unique, so suffix deterministically
+                # rather than dropping the second button.
+                if entity.domain not in _LABEL_COMMAND_DOMAINS:
+                    continue
+                base = out_name[:44].rstrip() or "Command"
+                suffix = 2
+                while True:
+                    cand = f"{base} {suffix}"
+                    if len(cand.encode("utf-8")) > 48:
+                        cand = f"{base[:44 - len(str(suffix)) - 1].rstrip()} {suffix}"
+                    if cand.lower() not in seen and cand.lower() not in disabled:
+                        out_name = cand
+                        break
+                    suffix += 1
+            seen.add(out_name.lower())
+            commands.append((out_name, value))
+        if entity_power:
+            emitted = commands[emitted_start:]
+            on = next((n for n, v in emitted
+                       if v.partition(":")[0] == alias and n == entity_power.get("on")), None)
+            off = next((n for n, v in emitted
+                        if v.partition(":")[0] == alias and n == entity_power.get("off")), None)
+            toggle = next((n for n, v in emitted
+                           if v.partition(":")[0] == alias and n == entity_power.get("toggle")), None)
+            chosen = None
             if toggle:
-                power = {"toggle": toggle}
+                chosen = {"toggle": toggle}
             elif on and off:
-                power = {"on": on, "off": off}
+                chosen = {"on": on, "off": off}
+            if chosen is not None:
+                power_candidates.append({
+                    "entity_id": entity.entity_id,
+                    "domain": entity.domain,
+                    "rank": _power_rank(entity),
+                    "power": chosen,
+                })
         for item in entity_inputs:
             if len(inputs) >= MAX_INPUTS:
                 break
@@ -942,6 +1051,27 @@ def merge_device(
             return None
     kept = {n for n, _ in commands}
     inputs = [i for i in inputs if i["command"] in kept]
+    # Pick the power entity (HA#31) only from commands that survived the
+    # trims, using the priority media_player, remote, sole fallback.
+    def _power_survives(candidate: dict) -> bool:
+        p = candidate["power"]
+        if "toggle" in p:
+            return p["toggle"] in kept
+        return p.get("on") in kept and p.get("off") in kept
+
+    surviving = [c for c in power_candidates if _power_survives(c)]
+    power = None
+    if surviving:
+        if power_entity:
+            override = [c for c in surviving if c["entity_id"] == power_entity]
+            if override:
+                power = override[0]["power"]
+        if power is None:
+            ranked = sorted(surviving, key=lambda c: (c["rank"], c["entity_id"]))
+            if ranked and ranked[0]["rank"] < 2:
+                power = ranked[0]["power"]
+            elif power_capable_count == 1 and ranked:
+                power = ranked[0]["power"]
     spec: dict[str, Any] = {
         "key": key,
         "name": group.name,
@@ -1083,6 +1213,7 @@ def build_merged_set(
     previous: dict[str, dict],
     taken_names: set[str] | None = None,
     warnings: list[str] | None = None,
+    power_entities: dict[str, str] | None = None,
 ) -> tuple[dict, list[str]]:
     """The v2 set for POST /api/ha-devices from device groups.
 
@@ -1117,7 +1248,8 @@ def build_merged_set(
             )
         before = previous.get(key) or _previous_for_group(group, previous)
         named = DeviceGroup(group.device_id, name, group.manufacturer, group.model, group.entities)
-        spec = merge_device(named, key, before, disabled.get(group.device_id), warnings)
+        spec = merge_device(named, key, before, disabled.get(group.device_id), warnings,
+                            power_entities.get(group.device_id) if power_entities else None)
         if spec:
             used.add(name.lower())
             devices.append(spec)
@@ -1136,6 +1268,7 @@ def build_combined_set(
     previous: dict[str, dict],
     taken_names: set[str] | None = None,
     warnings: list[str] | None = None,
+    power_entities: dict[str, str] | None = None,
 ) -> tuple[dict, list[str]]:
     """Merged v2 devices plus the single entities they don't already cover.
 
@@ -1146,7 +1279,7 @@ def build_combined_set(
     their names, so a colliding single is renamed, never the merged device.
     """
     merged_set, suppressed = build_merged_set(
-        webhook, groups, keys, disabled, previous, taken_names, warnings)
+        webhook, groups, keys, disabled, previous, taken_names, warnings, power_entities)
     merged_devices = merged_set["devices"]
     # Only devices actually emitted cover an entity: a group that was
     # suppressed (Cast twin) or trimmed to nothing must not hide a single.
