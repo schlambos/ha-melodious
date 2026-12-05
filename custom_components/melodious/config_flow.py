@@ -261,6 +261,7 @@ class MelodiousOptionsFlow(OptionsFlow):
                     continue
                 state = self.hass.states.get(reg_entry.entity_id)
                 _runtime = getattr(self.config_entry, "runtime_data", None)
+                own = getattr(reg_entry, "name", None) or getattr(reg_entry, "original_name", None)
                 members.append((_runtime._with_webos if _runtime else (lambda e: e))(Entity(
                     reg_entry.entity_id,
                     state.name if state else reg_entry.entity_id,
@@ -271,6 +272,7 @@ class MelodiousOptionsFlow(OptionsFlow):
                     device_id=device_id,
                     platform=reg_entry.platform,
                     state=state.state if state else "unavailable",
+                    command_name=str(own).strip() if own else None,
                 )))
             return DeviceGroup(
                 device_id,
@@ -290,6 +292,9 @@ class MelodiousOptionsFlow(OptionsFlow):
                 preview = merge_device(group, key=entities[0] if entities else device_id)
                 valid = {c["name"] for c in (preview["commands"] if preview else [])}
                 stored = saved.get(device_id, {})
+                power = user_input.get(f"power_{device_id}")
+                if power and power not in entities:
+                    power = None
                 devices.append({
                     "device_id": device_id,
                     # The hub key is chosen at push time (existing v1 device
@@ -299,6 +304,7 @@ class MelodiousOptionsFlow(OptionsFlow):
                     "disabled_commands": [c for c in
                                           (user_input.get(f"disabled_{device_id}") or [])
                                           if c in valid],
+                    "power_entity": power or None,
                 })
             bad = self._loop_labels(
                 [device["device_id"] for device in devices], entities_pick
@@ -322,6 +328,7 @@ class MelodiousOptionsFlow(OptionsFlow):
                 prev = {
                     "entities": user_input.get(f"entities_{device_id}"),
                     "disabled_commands": user_input.get(f"disabled_{device_id}"),
+                    "power_entity": user_input.get(f"power_{device_id}"),
                 }
             reg_ids = [e.entity_id for e in group.entities]
             schema_dict[vol.Optional(
@@ -329,6 +336,11 @@ class MelodiousOptionsFlow(OptionsFlow):
                 default=prev.get("entities") or reg_ids,
             )] = selector.SelectSelector(selector.SelectSelectorConfig(
                 options=reg_ids, multiple=True))
+            schema_dict[vol.Optional(
+                f"power_{device_id}",
+                default=prev.get("power_entity"),
+            )] = selector.SelectSelector(selector.SelectSelectorConfig(
+                options=reg_ids, multiple=False))
             preview = merge_device(group, key=reg_ids[0] if reg_ids else device_id,
                                    warnings=warnings)
             command_names = [c["name"] for c in (preview["commands"] if preview else [])]

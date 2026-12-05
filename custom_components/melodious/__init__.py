@@ -146,6 +146,14 @@ class MelodiousRuntime:
         self.sent = await self.store.async_load()
         self.allowed = allowed_values(self.sent or {})
 
+    @staticmethod
+    def _command_name(reg_entry: Any) -> str | None:
+        """An entity's own name without HA's device-name prefix (HA#32)."""
+        if reg_entry is None:
+            return None
+        own = getattr(reg_entry, "name", None) or getattr(reg_entry, "original_name", None)
+        return str(own).strip() if own else None
+
     def entities(self) -> list[Entity]:
         from homeassistant.helpers import entity_registry as er
 
@@ -156,10 +164,11 @@ class MelodiousRuntime:
             reg_entry = registry.async_get(entity_id)
             device_id = reg_entry.device_id if reg_entry else None
             platform = reg_entry.platform if reg_entry else None
+            command_name = self._command_name(reg_entry)
             if state is None:
                 out.append(Entity(entity_id, entity_id, available=False,
                                  device_id=device_id, platform=platform,
-                                 state=STATE_UNAVAILABLE))
+                                 state=STATE_UNAVAILABLE, command_name=command_name))
                 continue
             out.append(
                 Entity(
@@ -172,6 +181,7 @@ class MelodiousRuntime:
                     device_id=device_id,
                     platform=platform,
                     state=state.state,
+                    command_name=command_name,
                 )
             )
         return [self._with_webos(e) for e in out]
@@ -208,6 +218,7 @@ class MelodiousRuntime:
                     device_id=device_id,
                     platform=reg_entry.platform,
                     state=state.state if state else STATE_UNAVAILABLE,
+                    command_name=self._command_name(reg_entry),
                 ))
             groups.append(DeviceGroup(device_id, name or device_id, manufacturer, model,
                                       [self._with_webos(e) for e in members]))
@@ -240,6 +251,13 @@ class MelodiousRuntime:
             if item.get("device_id")
         }
 
+    def _power_entities(self) -> dict[str, str]:
+        return {
+            item["device_id"]: str(item["power_entity"])
+            for item in self.entry.options.get(CONF_DEVICES, [])
+            if item.get("device_id") and item.get("power_entity")
+        }
+
     def _build(self, warnings: list[str] | None = None) -> dict:
         previous = self._previous()
         groups = self.groups()
@@ -247,6 +265,7 @@ class MelodiousRuntime:
             device_set, _ = build_combined_set(
                 self.webhook_url, groups, self.entities(), self._device_keys(),
                 self._disabled(), previous, self.taken_names, warnings,
+                self._power_entities(),
             )
             return device_set
         return build_device_set(self.webhook_url, self.entities(), previous, self.taken_names)

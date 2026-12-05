@@ -35,7 +35,7 @@
       },
       "review": {
         "title": "Review merged devices",
-        "description": "Per device: which entities to merge, and which commands to leave off the hub.{warnings}",
+        "description": "Per device: which entities to merge, which commands to leave off the hub, and which entity does power (empty is automatic: media player, then remote, then a lone switch or light).{warnings}",
         "data": {
           "edit_mirror_devices": "Mirror hub devices into Home Assistant",
           "edit_theater_links": "Link LG HDMI ports to hub devices (display only)"
