@@ -32,7 +32,14 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .catalogue import POWER_OFF, Catalogue, engine_error, resolve_command
+from .catalogue import (
+    POWER_OFF,
+    Catalogue,
+    ambiguity_note,
+    device_command_attributes,
+    engine_error,
+    plan_device_commands,
+)
 from .coordinator import MelodiousCoordinator
 from .entity import hub_device_info
 from .hub import HubClient, HubError
@@ -85,10 +92,15 @@ class MelodiousRemote(CoordinatorEntity[MelodiousCoordinator], RemoteEntity, Res
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return {
+        commands, truncated = device_command_attributes(self._catalogue.devices)
+        attrs: dict[str, Any] = {
             "devices": [d.name for d in self._catalogue.devices],
+            "commands": commands,
             ATTR_LAST_ACTIVITY: self._last_activity,
         }
+        if truncated:
+            attrs["commands_truncated"] = True
+        return attrs
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -112,9 +124,10 @@ class MelodiousRemote(CoordinatorEntity[MelodiousCoordinator], RemoteEntity, Res
         if activity is None and not kwargs.get(ATTR_ACTIVITY) and catalogue.activities:
             activity = catalogue.activities[0]
         if activity is None:
-            _LOGGER.error("No activity %r on the hub; it has: %s", wanted,
-                          ", ".join(self.activity_list) or "none")
-            return
+            raise HomeAssistantError(
+                f"No activity {wanted!r} on the hub; it has: "
+                f"{', '.join(self.activity_list) or 'none'}"
+            )
         if activity.id == self._activity_id:
             _LOGGER.debug("%s is already running", activity.name)
             return
@@ -131,24 +144,22 @@ class MelodiousRemote(CoordinatorEntity[MelodiousCoordinator], RemoteEntity, Res
         await self.coordinator.async_request_refresh()
 
     async def async_send_command(self, command: Iterable[str], **kwargs: Any) -> None:
-        device_name = kwargs.get(ATTR_DEVICE)
-        if not device_name:
-            _LOGGER.error("send_command needs a device; the hub has: %s", self._device_names())
-            return
-        device = self._catalogue.device(device_name)
+        device_arg = kwargs.get(ATTR_DEVICE)
+        if not device_arg:
+            raise HomeAssistantError(
+                f"send_command needs a device; the hub has: {self._device_names()}"
+            )
+        device = self._catalogue.device(device_arg)
         if device is None:
-            _LOGGER.error("No device %r on the hub; it has: %s", device_name, self._device_names())
-            return
-        names = []
-        for item in command:
-            name = resolve_command(device, item)
-            if name is None:
-                _LOGGER.error("%s has no command %r; it has: %s", device.name, item,
-                              ", ".join(device.commands[:60]))
-            else:
-                names.append(name)
-        if not names:
-            return
+            raise HomeAssistantError(
+                f"No device {device_arg!r} on the hub; it has: {self._device_names()}"
+            )
+        if (note := ambiguity_note(self._catalogue.devices, device_arg)) is not None:
+            _LOGGER.info("%s", note)
+        try:
+            names = plan_device_commands(device, command)
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
         repeats = max(1, int(kwargs.get(ATTR_NUM_REPEATS) or 1))
         delay = max(0.0, float(kwargs.get(ATTR_DELAY_SECS, DEFAULT_DELAY_SECS) or 0))
         hold = max(0.0, float(kwargs.get(ATTR_HOLD_SECS) or 0))
@@ -166,7 +177,9 @@ class MelodiousRemote(CoordinatorEntity[MelodiousCoordinator], RemoteEntity, Res
                     else:
                         result = await client.send_command(device.id, name)
                         if (why := engine_error(result.get("reply"))) is not None:
-                            _LOGGER.warning("The hub didn't send %s to %s: %s", name, device.name, why)
+                            raise HomeAssistantError(
+                                f"The hub didn't send {name} to {device.name}: {why}"
+                            )
                 except HubError as err:
                     raise HomeAssistantError(f"The hub didn't send {name} to {device.name}: {err}") from err
                 sent += 1
