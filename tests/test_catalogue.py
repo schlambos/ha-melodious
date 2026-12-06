@@ -90,5 +90,74 @@ class CatalogueTests(unittest.TestCase):
         self.assertIsNone(catalogue.extract_state_version("garbage"))
 
 
+class AmbiguityTests(unittest.TestCase):
+    def test_exact_name_wins_over_a_different_id(self):
+        devices = (
+            catalogue.HubDevice(id="111", name="94891315", commands=(), is_ha=False),
+            catalogue.HubDevice(id="94891315", name="Yamaha", commands=(), is_ha=False),
+        )
+        note = catalogue.ambiguity_note(devices, "94891315")
+        self.assertIn("exact name", note)
+        self.assertIn("Yamaha", note)
+
+    def test_no_note_without_ambiguity(self):
+        cat = catalogue.Catalogue.from_config(CONFIG)
+        self.assertIsNone(catalogue.ambiguity_note(cat.devices, "Google TV"))
+        self.assertIsNone(catalogue.ambiguity_note(cat.devices, "66690268"))
+        self.assertIsNone(catalogue.ambiguity_note(cat.devices, "Roku"))
+
+
+class PlanCommandsTests(unittest.TestCase):
+    def setUp(self):
+        self.cat = catalogue.Catalogue.from_config(CONFIG)
+
+    def test_plans_by_name_id_and_case(self):
+        yamaha_like = self.cat.device("LG webOS TV")
+        self.assertEqual(
+            catalogue.plan_device_commands(yamaha_like, ["Input HDMI 1"]),
+            ["Input HDMI 1"],
+        )
+        self.assertEqual(
+            catalogue.plan_device_commands(yamaha_like, ["input hdmi 1"]),
+            ["Input HDMI 1"],
+        )
+
+    def test_unknown_command_names_the_devices_commands(self):
+        device = self.cat.device("LG webOS TV")
+        with self.assertRaises(ValueError) as ctx:
+            catalogue.plan_device_commands(device, ["InputHdmi5"])
+        self.assertIn("Input HDMI 1", str(ctx.exception))
+        self.assertIn("has no command", str(ctx.exception))
+
+    def test_empty_commands_raise(self):
+        device = self.cat.device("Google TV")
+        with self.assertRaises(ValueError):
+            catalogue.plan_device_commands(device, [])
+
+
+class CommandAttributesTests(unittest.TestCase):
+    def test_small_catalogue_fits_without_truncation(self):
+        cat = catalogue.Catalogue.from_config(CONFIG)
+        attrs, truncated = catalogue.device_command_attributes(cat.devices)
+        self.assertFalse(truncated)
+        self.assertEqual(attrs["Google TV"], ["DirectionUp", "Home"])
+        self.assertIn("Input HDMI 1", attrs["LG webOS TV"])
+
+    def test_large_catalogue_truncates_within_budget(self):
+        devices = tuple(
+            catalogue.HubDevice(
+                id=str(i), name=f"Device {i}",
+                commands=tuple(f"Command{j}" for j in range(200)),
+                is_ha=False,
+            )
+            for i in range(20)
+        )
+        attrs, truncated = catalogue.device_command_attributes(
+            devices, max_bytes=2000
+        )
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(json.dumps(attrs)), 2000)
+
+
 if __name__ == "__main__":
     unittest.main()

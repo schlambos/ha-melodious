@@ -228,6 +228,83 @@ def _resolve(items, name_or_id: str):
     return None
 
 
+def ambiguity_note(devices, name_or_id: str) -> str | None:
+    """Why an exact name won over a different numeric ID, or None.
+
+    Kept pure (no logger) so tests load this module directly; the caller
+    logs the returned note. Mirrors _resolve's order: exact name, then ID.
+    """
+    text = str(name_or_id).strip()
+    named = next((d for d in devices if d.name == text), None)
+    if named is None:
+        return None
+    other = next((d for d in devices if d.id == text and d is not named), None)
+    if other is None:
+        return None
+    return (
+        f"{text!r} matches device name {named.name!r} and the ID of "
+        f"{other.name!r}; using the exact name"
+    )
+
+
+def plan_device_commands(device: HubDevice, commands) -> list[str]:
+    """The hub spellings to send, or ValueError naming the device's commands.
+
+    Pure so tests cover the message without Home Assistant; the caller
+    turns ValueError into HomeAssistantError. Fails fast: any unknown
+    command aborts the whole call instead of silently sending a subset.
+    """
+    wanted = list(commands or [])
+    if not wanted:
+        raise ValueError(f"{device.name} got no command to send")
+    resolved: list[str] = []
+    unknown: list[str] = []
+    for item in wanted:
+        name = resolve_command(device, item)
+        if name is None:
+            unknown.append(str(item))
+        else:
+            resolved.append(name)
+    if unknown:
+        known = ", ".join(device.commands) or "none"
+        raise ValueError(
+            f"{device.name} has no command {unknown[0]!r}; it has: {known}"
+        )
+    return resolved
+
+
+#: JSON budget for the remote's per-device command attributes, well under
+#: Home Assistant's ~16 KiB state-attribute limit with room for the rest.
+MAX_COMMAND_ATTRS_BYTES = 8000
+
+
+def device_command_attributes(
+    devices, max_bytes: int = MAX_COMMAND_ATTRS_BYTES
+) -> tuple[dict[str, list[str]], bool]:
+    """Per-device command names that fit in max_bytes of JSON, plus truncated.
+
+    Keys are device names; a device whose full list does not fit keeps a
+    prefix of its commands. Callers expose the truncated flag so users know
+    the attributes are a preview, not the full list.
+    """
+    attrs: dict[str, list[str]] = {}
+    truncated = False
+    for device in devices:
+        names = list(device.commands)
+        while names and len(json.dumps({**attrs, device.name: names})) > max_bytes:
+            names = names[:-1]
+            truncated = True
+        if len(json.dumps({**attrs, device.name: names})) > max_bytes:
+            # Even an empty list for this device no longer fits; stop
+            # without adding it so the budget always holds.
+            truncated = True
+            break
+        if names != list(device.commands):
+            truncated = True
+        attrs[device.name] = names
+    return attrs, truncated
+
+
 def resolve_command(device: HubDevice, command: str) -> str | None:
     """The device's own spelling of a command: exact, then case-insensitive."""
     text = str(command).strip()

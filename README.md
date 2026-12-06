@@ -120,7 +120,8 @@ Each hub gets one `remote` entity (for example `remote.melodious_hub_192_168_0_1
 - **State:** on while an activity runs, off on PowerOff. `current_activity` and `activity_list` are the hub's activities; `devices` lists the hub's device names; `last_activity` is the one `remote.turn_on` resumes. It refreshes every 30 s and after every action, and shows unavailable (never off) when the hub can't be reached.
 - **`remote.turn_on`** starts `activity` (name or ID), or the last activity, or the first one. An activity that's already running isn't restarted. **`remote.turn_off`** runs PowerOff.
 - **`remote.send_command`** needs `device` (the hub's device name or ID) and sends each `command` by the hub's command name: IR, Bluetooth and Home Assistant devices alike. `num_repeats`, `delay_secs` (default 0.4) and `hold_secs` work as in the built-in integration. A hold is a real press-and-hold on the hub; on a Home Assistant device it repeats the command, so a toggle can fire more than once.
-- **Names** match exactly, then by ID, then case-insensitively. An unknown device or command is logged with the names the hub has, and nothing is sent. A command name is the hub's (`DirectionUp`, `Input HDMI 1`), not a key code (`DPAD_UP`).
+- **Names** match exactly, then by ID, then case-insensitively. When `device` matches both an exact device name and a different device's ID, the exact name wins. An unknown device or command fails loudly: the action raises and names what the hub has. A command name is the hub's (`DirectionUp`, `Input HDMI 1`), not a key code (`DPAD_UP`).
+- **Finding commands:** the remote's attributes list each device's command names under `commands`, capped to stay small. When the full list does not fit, `commands_truncated` is true; the full list is on the hub at `GET /api/activity-config` (`DevicesWithFeatures` beside each `Device`), or in Configure when mirroring hub devices.
 - **Not supported:** `learn_command` and `delete_command`. Learn IR in the Melodious app.
 
 ```yaml
@@ -133,6 +134,11 @@ actions:
     data:
       device: LG webOS TV OLED65C4PUA
       command: Input HDMI 4
+  - action: remote.send_command
+    target: {entity_id: remote.melodious_hub_192_168_0_123}
+    data:
+      device: "94891315"
+      command: InputHdmi5
 ```
 
 Every command the hub sends to a Home Assistant device also fires a `melodious.command_received` event (`hub`, `device`, `device_key`, `entity_id`, `command`, `action`, `value`), so a Harmony button can trigger any automation:
