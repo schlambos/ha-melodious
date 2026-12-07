@@ -393,6 +393,53 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(salon_spec["key"], "scene.salon_legacy")
             notif.async_dismiss.assert_any_call(self.hass, "melodious_test_retained")
 
+    async def test_push_warns_when_the_hub_stored_a_different_webhook(self):
+        # #36: the hub answers a commit with the webhook target it stored.
+        # If that is not where this integration listens (stale address),
+        # hub commands go nowhere and both sides looked healthy: say so.
+        self.entry.data = {"ha_url": "http://ha", "webhook_id": "hook"}
+        client = self.runtime.client
+        client.device_names = AsyncMock(return_value=set())
+        client.ha_devices = AsyncMock(return_value=[])
+        client.features = AsyncMock(return_value={"ha-devices-v2"})
+        client.commit = AsyncMock(return_value={
+            "ok": True, "changed": True, "added": ["Good Night"], "updated": [],
+            "removed": [], "retained": [],
+            "webhook": "http://198.51.100.9:8123/api/webhook/hook",
+        })
+        self.runtime.store.async_save = AsyncMock()
+        self.runtime.schedule_state_push = lambda immediate=False: None
+        self.runtime.sent = None
+        self.runtime.groups = lambda: []
+        self.runtime.entities = lambda: [Entity("script.goodnight", "Good Night", state="off")]
+        with patch("custom_components.melodious.persistent_notification") as notif, \
+                self.assertLogs("custom_components.melodious", level="WARNING") as logs:
+            await self.runtime.async_push(force=True)
+        self.assertTrue(any("different webhook target" in line for line in logs.output))
+        webhook_notes = [
+            c for c in notif.async_create.call_args_list
+            if c.kwargs.get("notification_id") == "melodious_test_webhook"
+        ]
+        self.assertEqual(len(webhook_notes), 1)
+
+    async def test_skipped_and_dispatched_hub_calls_are_in_the_log(self):
+        # #36: a hub call that reaches Home Assistant but runs nothing used
+        # to leave no trace above debug. Both the dispatch and the skip are
+        # now info, so the log shows the call arrived and what happened.
+        self.runtime.sent = {"devices": [{
+            "entity": ENTITY,
+            "commands": [{"name": "PowerOn", "value": "turn_on"},
+                         {"name": "VolumeUp", "value": "volume_up"}],
+        }]}
+        self.runtime.allowed = {ENTITY: {"turn_on", "volume_up"}}
+        with self.assertLogs("custom_components.melodious", level="INFO") as logs:
+            self.runtime.run(ENTITY, "turn_on")
+        self.assertTrue(any("Skipping" in line and "already on" in line for line in logs.output))
+        with self.assertLogs("custom_components.melodious", level="INFO") as logs:
+            self.runtime.run(ENTITY, "volume_up")
+            await asyncio.gather(*self.tasks)
+        self.assertTrue(any("Hub sent" in line for line in logs.output))
+
     async def test_push_refusal_keeps_hub_error_in_notification(self):
         self.entry.data = {"ha_url": "http://ha", "webhook_id": "hook"}
         client = self.runtime.client
