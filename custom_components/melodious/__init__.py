@@ -338,6 +338,20 @@ class MelodiousRuntime:
                 _LOGGER.warning("Could not update the hub's devices, trying again in %ss: %s", RETRY_SECONDS, err)
                 self._timer = async_call_later(self.hass, RETRY_SECONDS, self._timer_fired)
                 return
+            stored_webhook = result.get("webhook")
+            if isinstance(stored_webhook, str) and stored_webhook and stored_webhook != self.webhook_url:
+                _LOGGER.warning(
+                    "Hub stored a different webhook target than the integration sent: "
+                    "stored %s, sent %s", stored_webhook, self.webhook_url)
+                persistent_notification.async_create(
+                    self.hass,
+                    f"The hub will post device commands to {stored_webhook}, but this "
+                    f"integration listens at {self.webhook_url}. Hub commands for Home "
+                    "Assistant devices will not arrive until both agree. Check the Home "
+                    "Assistant address in the integration settings.",
+                    title="Melodious",
+                    notification_id=f"{DOMAIN}_{self.entry.entry_id}_webhook",
+                )
             prev_devices = (self.sent or {}).get("devices", []) + (self._hub_seed or {}).get("devices", [])
             self.sent = device_set
             self._refused = None
@@ -504,7 +518,7 @@ class MelodiousRuntime:
             _LOGGER.warning("Ignoring %s for %s: no service for it", value, entity_id)
             return
         domain, service, data = call
-        _LOGGER.debug("Hub sent %s for %s: %s.%s", value, entity_id, domain, service)
+        _LOGGER.info("Hub sent %s for %s: %s.%s", value, entity_id, domain, service)
         self.hass.bus.async_fire(
             "melodious.command_received",
             {
@@ -528,11 +542,18 @@ class MelodiousRuntime:
             self.webos.theater(entity_id) if platform == "webostv" else None,
         )
         if reason:
-            _LOGGER.debug("Skipping %s for %s: %s", value, entity_id, reason)
+            _LOGGER.info("Skipping %s for %s: %s", value, entity_id, reason)
             return
         async def execute_service() -> None:
             is_input = action.startswith("webos_input:")
-            await self.hass.services.async_call(domain, service, data, blocking=is_input)
+            try:
+                await self.hass.services.async_call(domain, service, data, blocking=is_input)
+            except Exception:
+                _LOGGER.error(
+                    "Hub command %s for %s failed as %s.%s", value, entity_id, domain, service,
+                    exc_info=True,
+                )
+                return
             if is_input:
                 self.webos.invalidate(entity_id)
                 await self.async_refresh_webos()
@@ -567,8 +588,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: MelodiousConfigEntry) ->
             body = await request.json()
         except ValueError:
             body = None
-        if isinstance(body, dict):
+        if isinstance(body, dict) and (body.get("device") or body.get("command")):
             runtime.run(str(body.get("device", "")), str(body.get("command", "")))
+        else:
+            _LOGGER.warning("Hub webhook called with no device or command: %r", body)
         # Always 200: any other answer makes the hub's engine rescan the network.
         return web.Response(status=200)
 
