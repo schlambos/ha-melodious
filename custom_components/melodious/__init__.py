@@ -14,6 +14,7 @@ from datetime import timedelta
 import logging
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from aiohttp import web
 
@@ -53,7 +54,7 @@ from .devices import (
     skip_reason,
 )
 from .entity import hub_device_info
-from .hub import HubClient, HubError, HubRefused
+from .hub import HubClient, HubError, HubRefused, mask_webhook_id, redact_secrets
 from .webos import POLL_SECONDS, WebOSObservations
 
 _LOGGER = logging.getLogger(__name__)
@@ -76,7 +77,50 @@ def hub_client(hass: HomeAssistant, data: dict[str, Any]) -> HubClient:
         data[CONF_PORT],
         data.get(CONF_USERNAME) or None,
         data.get(CONF_PASSWORD) or None,
+        data.get(CONF_WEBHOOK_ID) or None,
     )
+
+
+def redact_webhook_url(url: str) -> str:
+    """A webhook URL that is safe to log or show, with the ID masked.
+
+    Keeps the scheme, host, port and /api/webhook/, and replaces the ID
+    with its last 4 characters. Anything that is not a webhook URL loses
+    its path entirely, so a malformed stored target cannot leak either.
+    """
+    parsed = urlparse(url.strip())
+    if parsed.scheme and parsed.netloc:
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        marker = "/api/webhook/"
+        if marker in parsed.path:
+            webhook_id = parsed.path.split(marker, 1)[1].split("/", 1)[0]
+            return f"{origin}/api/webhook/{mask_webhook_id(webhook_id)}"
+        return origin
+    return "…"
+
+
+def _webhook_parts(url: str) -> tuple[str, str | None]:
+    """(origin, webhook ID) for comparing two webhook targets."""
+    parsed = urlparse(url.strip())
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}" if parsed.netloc else ""
+    marker = "/api/webhook/"
+    webhook_id = parsed.path.split(marker, 1)[1].split("/", 1)[0] if marker in parsed.path else None
+    return origin, webhook_id or None
+
+
+def webhook_mismatch_detail(stored: str, sent: str) -> str:
+    """Which part of two webhook targets differs, without naming either ID."""
+    stored_origin, stored_id = _webhook_parts(stored)
+    sent_origin, sent_id = _webhook_parts(sent)
+    host_differs = stored_origin != sent_origin
+    id_differs = stored_id != sent_id
+    if host_differs and id_differs:
+        return "both the host and the webhook ID differ"
+    if host_differs:
+        return "only the host differs"
+    if id_differs:
+        return "only the webhook ID differs"
+    return "the targets differ"
 
 
 class MelodiousRuntime:
@@ -141,6 +185,10 @@ class MelodiousRuntime:
     @property
     def webhook_url(self) -> str:
         return f"{self.entry.data[CONF_HA_URL].rstrip('/')}/api/webhook/{self.entry.data[CONF_WEBHOOK_ID]}"
+
+    def log_safe(self, text: str) -> str:
+        """Text with any webhook ID masked, safe for a log or notification."""
+        return redact_secrets(text, str(self.entry.data.get(CONF_WEBHOOK_ID) or ""))
 
     async def async_load(self) -> None:
         self.sent = await self.store.async_load()
@@ -324,30 +372,35 @@ class MelodiousRuntime:
                     return
                 result = await self.client.commit(device_set)
             except HubRefused as err:
-                _LOGGER.warning("The hub refused the Home Assistant devices: %s", err)
+                safe_err = self.log_safe(str(err))
+                _LOGGER.warning("The hub refused the Home Assistant devices: %s", safe_err)
                 self._refused = device_set
                 self._refused_at = time.monotonic()
                 persistent_notification.async_create(
                     self.hass,
-                    f"The hub didn't take the change: {err}",
+                    f"The hub didn't take the change: {safe_err}",
                     title="Melodious",
                     notification_id=f"{DOMAIN}_{self.entry.entry_id}",
                 )
                 return
             except HubError as err:
-                _LOGGER.warning("Could not update the hub's devices, trying again in %ss: %s", RETRY_SECONDS, err)
+                _LOGGER.warning(
+                    "Could not update the hub's devices, trying again in %ss: %s",
+                    RETRY_SECONDS, self.log_safe(str(err)))
                 self._timer = async_call_later(self.hass, RETRY_SECONDS, self._timer_fired)
                 return
             stored_webhook = result.get("webhook")
             if isinstance(stored_webhook, str) and stored_webhook and stored_webhook != self.webhook_url:
+                detail = webhook_mismatch_detail(stored_webhook, self.webhook_url)
                 _LOGGER.warning(
                     "Hub stored a different webhook target than the integration sent: "
-                    "stored %s, sent %s", stored_webhook, self.webhook_url)
+                    "stored %s, sent %s (%s)",
+                    redact_webhook_url(stored_webhook), redact_webhook_url(self.webhook_url), detail)
                 persistent_notification.async_create(
                     self.hass,
-                    f"The hub will post device commands to {stored_webhook}, but this "
-                    f"integration listens at {self.webhook_url}. Hub commands for Home "
-                    "Assistant devices will not arrive until both agree. Check the Home "
+                    f"The hub will post device commands to {redact_webhook_url(stored_webhook)}, but this "
+                    f"integration listens at {redact_webhook_url(self.webhook_url)}. Hub commands for Home "
+                    f"Assistant devices will not arrive until both agree ({detail}). Check the Home "
                     "Assistant address in the integration settings.",
                     title="Melodious",
                     notification_id=f"{DOMAIN}_{self.entry.entry_id}_webhook",
@@ -466,7 +519,7 @@ class MelodiousRuntime:
             try:
                 await self.client.push_state(payload)
             except HubError as err:
-                _LOGGER.debug("Could not push Home Assistant state to the hub: %s", err)
+                _LOGGER.debug("Could not push Home Assistant state to the hub: %s", self.log_safe(str(err)))
 
     @callback
     def async_state_changed(self, _event: Event[EventStateChangedData]) -> None:
@@ -490,7 +543,9 @@ class MelodiousRuntime:
     def run(self, device_key: str, value: str) -> None:
         """Run one webhook call, without waiting: the hub drops IP commands queued over 500 ms."""
         if value not in self.allowed.get(device_key, set()):
-            _LOGGER.warning("Ignoring %s for %s: not a command Melodious set up", value, device_key)
+            _LOGGER.warning(
+                "Ignoring %s for %s: not a command Melodious set up",
+                self.log_safe(value), self.log_safe(device_key))
             return
         device = self._find_device(device_key)
         entity_id, action, command_name = device_key, value, value
@@ -590,8 +645,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: MelodiousConfigEntry) ->
             body = None
         if isinstance(body, dict) and (body.get("device") or body.get("command")):
             runtime.run(str(body.get("device", "")), str(body.get("command", "")))
+        elif isinstance(body, dict):
+            _LOGGER.warning(
+                "Hub webhook called with no device or command: keys %s", sorted(body))
         else:
-            _LOGGER.warning("Hub webhook called with no device or command: %r", body)
+            _LOGGER.warning(
+                "Hub webhook called with no device or command: %s body",
+                type(body).__name__)
         # Always 200: any other answer makes the hub's engine rescan the network.
         return web.Response(status=200)
 

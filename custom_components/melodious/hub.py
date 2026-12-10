@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import quote
 
@@ -9,6 +10,38 @@ import aiohttp
 
 from .catalogue import extract_state_version
 from .devices import hub_ha_devices
+
+_WEBHOOK_ID_RE = re.compile(r"(/api/webhook/)([^\s/'\"?&#]+)")
+
+
+def mask_webhook_id(webhook_id: str) -> str:
+    """A webhook ID that is safe to show: its last 4 characters, or nothing."""
+    return "…" if len(webhook_id) <= 4 else f"…{webhook_id[-4:]}"
+
+
+def redact_webhook_urls(text: str) -> str:
+    """Text with every webhook URL's ID replaced by its last 4 characters.
+
+    Hub error text is shown in logs, notifications and service errors. If
+    the hub ever quotes a webhook target back, the ID must not go with it:
+    the ID alone is enough to send commands into Home Assistant.
+    """
+    def masked(match: re.Match[str]) -> str:
+        return match.group(1) + mask_webhook_id(match.group(2))
+    return _WEBHOOK_ID_RE.sub(masked, text)
+
+
+def redact_secrets(text: str, webhook_id: str | None = None) -> str:
+    """Text safe to log: webhook URLs masked, plus this entry's bare ID.
+
+    A hub can echo the ID on its own, without the /api/webhook/ prefix that
+    ``redact_webhook_urls`` looks for, so the known ID is masked wherever
+    it appears.
+    """
+    masked = redact_webhook_urls(text)
+    if webhook_id and len(webhook_id) > 4:
+        masked = masked.replace(webhook_id, mask_webhook_id(webhook_id))
+    return masked
 
 
 class HubError(Exception):
@@ -29,10 +62,16 @@ class HubClient:
         port: int,
         username: str | None = None,
         password: str | None = None,
+        webhook_id: str | None = None,
     ) -> None:
         self._session = session
         self._base = f"http://{host}:{port}"
         self._auth = aiohttp.BasicAuth(username, password or "") if username else None
+        self._webhook_id = webhook_id
+
+    def _redact(self, text: str) -> str:
+        """Hub text that is safe to put in an exception, a log or the UI."""
+        return redact_secrets(text, self._webhook_id)
 
     async def _request(
         self, method: str, path: str, payload: Any = None, timeout: int = 20, form: dict | None = None
@@ -55,13 +94,16 @@ class HubClient:
                 except ValueError:
                     body = None
                 if response.status == 422:
-                    raise HubRefused((body or {}).get("error") or "the hub refused the change")
+                    refused = (body or {}).get("error") or "the hub refused the change"
+                    raise HubRefused(self._redact(str(refused)))
                 if response.status != 200 or not isinstance(body, dict):
                     detail = (body or {}).get("error") if isinstance(body, dict) else None
-                    raise HubError(detail or f"the hub answered HTTP {response.status}")
+                    raise HubError(
+                        self._redact(str(detail)) if detail else f"the hub answered HTTP {response.status}"
+                    )
                 return body
         except (aiohttp.ClientError, TimeoutError) as err:
-            raise HubError(f"could not reach the hub: {err}") from err
+            raise HubError(self._redact(f"could not reach the hub: {err}")) from err
 
     async def features(self) -> set[str]:
         """Feature flags from GET /api/version; empty when the hub predates it."""
