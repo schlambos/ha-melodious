@@ -397,7 +397,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         # #36: the hub answers a commit with the webhook target it stored.
         # If that is not where this integration listens (stale address),
         # hub commands go nowhere and both sides looked healthy: say so.
-        self.entry.data = {"ha_url": "http://ha", "webhook_id": "hook"}
+        # The warning and the notification name the masked targets only:
+        # the webhook ID is a secret and HA logs get pasted into issues.
+        sent_id = "test-webhook-secret-aaaa1111"
+        self.entry.data = {"ha_url": "http://ha", "webhook_id": sent_id}
         client = self.runtime.client
         client.device_names = AsyncMock(return_value=set())
         client.ha_devices = AsyncMock(return_value=[])
@@ -405,7 +408,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         client.commit = AsyncMock(return_value={
             "ok": True, "changed": True, "added": ["Good Night"], "updated": [],
             "removed": [], "retained": [],
-            "webhook": "http://198.51.100.9:8123/api/webhook/hook",
+            "webhook": f"http://198.51.100.9:8123/api/webhook/{sent_id}",
         })
         self.runtime.store.async_save = AsyncMock()
         self.runtime.schedule_state_push = lambda immediate=False: None
@@ -415,12 +418,120 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with patch("custom_components.melodious.persistent_notification") as notif, \
                 self.assertLogs("custom_components.melodious", level="WARNING") as logs:
             await self.runtime.async_push(force=True)
-        self.assertTrue(any("different webhook target" in line for line in logs.output))
+        joined_logs = "\n".join(logs.output)
+        self.assertIn("different webhook target", joined_logs)
+        self.assertIn("only the host differs", joined_logs)
+        self.assertNotIn(sent_id, joined_logs)
+        self.assertIn("…1111", joined_logs)
         webhook_notes = [
             c for c in notif.async_create.call_args_list
             if c.kwargs.get("notification_id") == "melodious_test_webhook"
         ]
         self.assertEqual(len(webhook_notes), 1)
+        message = webhook_notes[0].args[1]
+        self.assertNotIn(sent_id, message)
+        self.assertIn("only the host differs", message)
+        self.assertIn("…1111", message)
+
+    async def test_push_webhook_mismatch_says_what_differs_without_the_ids(self):
+        # Same host with a new ID, and a new host with a new ID: the log
+        # and the notification say which part differs and never print
+        # either full webhook ID.
+        sent_id = "test-webhook-secret-aaaa1111"
+        stored_id = "test-webhook-secret-bbbb2222"
+        cases = [
+            ("http://198.51.100.9:8123", f"http://198.51.100.9:8123/api/webhook/{stored_id}",
+             "only the webhook ID differs"),
+            ("http://ha", f"http://198.51.100.9:8123/api/webhook/{stored_id}",
+             "both the host and the webhook ID differ"),
+        ]
+        for ha_url, stored, detail in cases:
+            with self.subTest(stored=stored):
+                self.entry.data = {"ha_url": ha_url, "webhook_id": sent_id}
+                client = self.runtime.client
+                client.device_names = AsyncMock(return_value=set())
+                client.ha_devices = AsyncMock(return_value=[])
+                client.features = AsyncMock(return_value={"ha-devices-v2"})
+                client.commit = AsyncMock(return_value={
+                    "ok": True, "changed": True, "added": [], "updated": [],
+                    "removed": [], "retained": [], "webhook": stored,
+                })
+                self.runtime.store.async_save = AsyncMock()
+                self.runtime.schedule_state_push = lambda immediate=False: None
+                self.runtime.sent = None
+                self.runtime.groups = lambda: []
+                self.runtime.entities = lambda: [Entity("script.goodnight", "Good Night", state="off")]
+                with patch("custom_components.melodious.persistent_notification") as notif, \
+                        self.assertLogs("custom_components.melodious", level="WARNING") as logs:
+                    await self.runtime.async_push(force=True)
+                joined_logs = "\n".join(logs.output)
+                self.assertIn(detail, joined_logs)
+                self.assertNotIn(sent_id, joined_logs)
+                self.assertNotIn(stored_id, joined_logs)
+                notes = [
+                    c for c in notif.async_create.call_args_list
+                    if c.kwargs.get("notification_id") == "melodious_test_webhook"
+                ]
+                self.assertEqual(len(notes), 1)
+                self.assertIn(detail, notes[0].args[1])
+                self.assertNotIn(sent_id, notes[0].args[1])
+                self.assertNotIn(stored_id, notes[0].args[1])
+
+    def test_webhook_url_masking_keeps_the_address_and_last_four(self):
+        from custom_components.melodious import redact_webhook_url, webhook_mismatch_detail
+        from custom_components.melodious.hub import redact_webhook_urls
+        self.assertEqual(
+            redact_webhook_url("http://192.168.1.20:8123/api/webhook/abcdef123456"),
+            "http://192.168.1.20:8123/api/webhook/…3456")
+        self.assertEqual(
+            webhook_mismatch_detail(
+                "http://ha:8123/api/webhook/abcdef123456",
+                "http://ha:8123/api/webhook/abcdef999999"),
+            "only the webhook ID differs")
+        masked = redact_webhook_urls("bad target http://ha:8123/api/webhook/hubsecret4444 failed")
+        self.assertNotIn("hubsecret4444", masked)
+        self.assertIn("http://ha:8123/api/webhook/…4444", masked)
+
+    def test_a_bare_webhook_id_is_masked_too(self):
+        # A hub can echo the ID on its own, without the /api/webhook/ prefix.
+        from custom_components.melodious.hub import redact_secrets
+        webhook_id = "bare-secret-dddd5555"
+        masked = redact_secrets(f"the hub rejected webhook {webhook_id}", webhook_id)
+        self.assertNotIn(webhook_id, masked)
+        self.assertIn("…5555", masked)
+        # A short ID leaves nothing behind at all.
+        self.assertEqual(redact_secrets("id ab12", "ab12"), "id ab12")
+
+    async def test_hub_errors_carry_no_webhook_id(self):
+        # The exception text reaches remote/button/switch/select as a
+        # HomeAssistantError and lands in the log, so it must be clean.
+        from custom_components.melodious.hub import HubClient, HubError
+        webhook_id = "client-secret-eeee6666"
+        client = HubClient(Mock(), "hub", 8080, webhook_id=webhook_id)
+        for status, body in ((422, {"error": f"no such webhook {webhook_id}"}),
+                             (500, {"error": f"target http://ha:8123/api/webhook/{webhook_id}"})):
+            with self.subTest(status=status):
+                response = Mock(status=status)
+                response.json = AsyncMock(return_value=body)
+                response.__aenter__ = AsyncMock(return_value=response)
+                response.__aexit__ = AsyncMock(return_value=False)
+                client._session.request = Mock(return_value=response)
+                with self.assertRaises(HubError) as caught:
+                    await client._request("GET", "/api/ha-devices")
+                self.assertNotIn(webhook_id, str(caught.exception))
+
+    async def test_diagnostics_redact_the_webhook_id(self):
+        from custom_components.melodious.diagnostics import async_get_config_entry_diagnostics
+        entry = SimpleNamespace(
+            data={"ha_url": "http://ha", "webhook_id": "diag-secret-cccc3333",
+                  "password": "hub-password"},
+            options={})
+        result = await async_get_config_entry_diagnostics(self.hass, entry)
+        dumped = json.dumps(result)
+        self.assertNotIn("diag-secret-cccc3333", dumped)
+        self.assertNotIn("hub-password", dumped)
+        self.assertIn("**REDACTED**", dumped)
+        self.assertIn("http://ha", dumped)
 
     async def test_skipped_and_dispatched_hub_calls_are_in_the_log(self):
         # #36: a hub call that reaches Home Assistant but runs nothing used
