@@ -10,6 +10,7 @@ uv run --python 3.13 --with homeassistant==2026.1.2 python -m unittest discover 
 uv run --python 3.14 --with homeassistant==2026.11.1 python -m unittest discover -s tests_ha
 """
 
+from dataclasses import dataclass
 from datetime import timedelta
 import json
 import logging
@@ -30,7 +31,7 @@ from custom_components.melodious import MelodiousRuntime
 from custom_components.melodious.button import MirrorButtonSpec, MirrorCommandButton
 from custom_components.melodious.catalogue import Catalogue
 from custom_components.melodious.const import DOMAIN
-from custom_components.melodious.entity import hub_device_info, hub_key
+from custom_components.melodious.entity import device_info_value, hub_device_info, hub_key
 from custom_components.melodious.select import MirrorInputSelect
 from custom_components.melodious.sensor import MirrorActivitySensor
 from custom_components.melodious.switch import MirrorPowerSwitch
@@ -51,6 +52,46 @@ def _config_entry():
     # Keep only the fields this release's ConfigEntry takes.
     accepted = config_entries.ConfigEntry.__init__.__code__.co_varnames
     return config_entries.ConfigEntry(**{k: v for k, v in fields.items() if k in accepted})
+
+
+class DeviceInfoValueTests(unittest.TestCase):
+    """device_info_value reads the TypedDict and the dataclass DeviceInfo alike."""
+
+    def test_reads_both_device_info_shapes(self):
+        fields = {
+            "identifiers": {(DOMAIN, "hub")},
+            "manufacturer": "Melodious",
+            "model": None,
+            "name": "Melodious hub",
+        }
+
+        unset = object()
+
+        @dataclass
+        class DataclassDeviceInfo:
+            # Mirrors HA's dataclass: unset fields are a sentinel and
+            # as_dict() returns only the fields that are set.
+            identifiers: object = unset
+            manufacturer: object = unset
+            model: object = unset
+            name: object = unset
+
+            def as_dict(self):
+                return {
+                    key: value
+                    for key, value in vars(self).items()
+                    if value is not unset
+                }
+
+        missing = object()
+        for info in (dict(fields), DataclassDeviceInfo(**fields)):
+            self.assertEqual(device_info_value(info, "identifiers"), fields["identifiers"])
+            self.assertEqual(device_info_value(info, "manufacturer"), "Melodious")
+            self.assertEqual(device_info_value(info, "name"), "Melodious hub")
+            # A field set to None stays None; an unset field takes the default.
+            self.assertIsNone(device_info_value(info, "model", missing))
+            self.assertIs(device_info_value(info, "sw_version", missing), missing)
+            self.assertIsNone(device_info_value(info, "sw_version"))
 
 
 class DeviceLinkTests(unittest.IsolatedAsyncioTestCase):
@@ -76,11 +117,11 @@ class DeviceLinkTests(unittest.IsolatedAsyncioTestCase):
         info = hub_device_info(self.entry)
         hub = self.registry.async_get_or_create(
             config_entry_id=self.entry.entry_id,
-            identifiers=info["identifiers"],
-            manufacturer=info.get("manufacturer"),
-            model=info.get("model"),
-            name=info.get("name"),
-            configuration_url=info.get("configuration_url"),
+            identifiers=device_info_value(info, "identifiers"),
+            manufacturer=device_info_value(info, "manufacturer"),
+            model=device_info_value(info, "model"),
+            name=device_info_value(info, "name"),
+            configuration_url=device_info_value(info, "configuration_url"),
         )
         runtime.hub_device_id = hub.id
         self.entry.runtime_data = runtime
@@ -135,19 +176,27 @@ class DeviceLinkTests(unittest.IsolatedAsyncioTestCase):
         # through the config entry, which every release supports.
         devices = dr.async_entries_for_config_entry(self.registry, self.entry.entry_id)
         for _domain, entity in self._entities():
-            identifiers = entity.device_info["identifiers"]
+            identifiers = device_info_value(entity.device_info, "identifiers")
             device = next((d for d in devices if identifiers <= d.identifiers), None)
             self.assertIsNotNone(device, identifiers)
             self.assertEqual(device.via_device_id, self.hub.id, device.name)
 
     def test_device_info_sets_only_the_link_this_release_accepts(self):
         deprecated = getattr(dr, "_DEPRECATED_DEVICE_INFO_PARAMETERS", {})
+        missing = object()
         for _domain, entity in self._entities():
             info = entity.device_info
-            if "via_device_id" in getattr(dr.DeviceInfo, "__optional_keys__", ()):
-                self.assertEqual(info["via_device_id"], self.hub.id)
-                self.assertNotIn("via_device", info)
-                self.assertEqual([key for key in deprecated if key in info], [])
+            # __annotations__ names the fields on the TypedDict and the dataclass.
+            if "via_device_id" in getattr(dr.DeviceInfo, "__annotations__", {}):
+                self.assertEqual(device_info_value(info, "via_device_id"), self.hub.id)
+                self.assertIs(device_info_value(info, "via_device", missing), missing)
+                self.assertEqual(
+                    [key for key in deprecated
+                     if device_info_value(info, key, missing) is not missing],
+                    [],
+                )
             else:
-                self.assertEqual(info["via_device"], (DOMAIN, hub_key(self.entry)))
-                self.assertNotIn("via_device_id", info)
+                self.assertEqual(
+                    device_info_value(info, "via_device"), (DOMAIN, hub_key(self.entry))
+                )
+                self.assertIs(device_info_value(info, "via_device_id", missing), missing)

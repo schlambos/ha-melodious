@@ -13,6 +13,7 @@ from custom_components.melodious.button import HubActivityButton
 from custom_components.melodious.catalogue import Catalogue
 from custom_components.melodious.const import CONF_MIRROR_DEVICES
 from custom_components.melodious.coordinator import MelodiousCoordinator
+from custom_components.melodious.entity import device_info_value
 from custom_components.melodious.select import HubActivitySelect, MirrorInputSelect
 from custom_components.melodious.sensor import HubActivitySensor, MirrorActivitySensor
 from custom_components.melodious.switch import MirrorPowerSwitch
@@ -73,10 +74,10 @@ class MirrorSwitchTests(unittest.IsolatedAsyncioTestCase):
         added = []
         await switch.async_setup_entry(None, data, added.extend)
         self.assertEqual(
-            sorted(entity.device_info["name"] for entity in added),
+            sorted(device_info_value(entity.device_info, "name") for entity in added),
             ["Google TV", "HiFi", "LG TV", "Nakamichi Amp"],
         )
-        self.assertNotIn("Toping E30", [e.device_info["name"] for e in added])
+        self.assertNotIn("Toping E30", [device_info_value(e.device_info, "name") for e in added])
 
     async def test_state_follows_activity_membership(self):
         data = entry()
@@ -162,7 +163,7 @@ class MirrorInputSelectTests(unittest.IsolatedAsyncioTestCase):
         inputs = [entity for entity in added if isinstance(entity, MirrorInputSelect)]
         hubs = [entity for entity in added if isinstance(entity, HubActivitySelect)]
         self.assertEqual(
-            sorted(entity.device_info["name"] for entity in inputs),
+            sorted(device_info_value(entity.device_info, "name") for entity in inputs),
             ["Google TV", "HiFi", "LG TV", "Nakamichi Amp"],
         )
         self.assertEqual(len(hubs), 1)

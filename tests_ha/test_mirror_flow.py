@@ -10,6 +10,7 @@ from custom_components.melodious.catalogue import Catalogue
 from custom_components.melodious.button import MirrorCommandButton
 from custom_components.melodious.config_flow import MelodiousOptionsFlow
 from custom_components.melodious.const import CONF_MIRROR_DEVICES
+from custom_components.melodious.entity import device_info_value
 from custom_components.melodious.mirror import MirrorButtonSpec
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,9 +125,9 @@ class MirrorButtonEntityTests(unittest.IsolatedAsyncioTestCase):
         entity = MirrorCommandButton(coordinator, config_entry, spec)
         self.assertEqual(entity.unique_id, f"{HOST}_{NAKAMICHI}_button_VolumeUp")
         self.assertEqual(entity.name, "VolumeUp")
-        self.assertEqual(entity.device_info["manufacturer"], "Nakamichi")
-        self.assertEqual(entity.device_info["model"], "Shockwafe Pro 7.1")
-        self.assertIn((f"{HOST}:{NAKAMICHI}"), str(entity.device_info["identifiers"]))
+        self.assertEqual(device_info_value(entity.device_info, "manufacturer"), "Nakamichi")
+        self.assertEqual(device_info_value(entity.device_info, "model"), "Shockwafe Pro 7.1")
+        self.assertIn((f"{HOST}:{NAKAMICHI}"), str(device_info_value(entity.device_info, "identifiers")))
         self.assertTrue(entity.extra_state_attributes["tap_only"])
         self.assertIn("hold_secs", entity.extra_state_attributes["hold"])
 

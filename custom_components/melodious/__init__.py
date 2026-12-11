@@ -53,7 +53,7 @@ from .devices import (
     service_call,
     skip_reason,
 )
-from .entity import hub_device_info
+from .entity import device_info_value, hub_device_info
 from .hub import HubClient, HubError, HubRefused, mask_webhook_id, redact_secrets
 from .webos import POLL_SECONDS, WebOSObservations
 
@@ -629,11 +629,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: MelodiousConfigEntry) ->
     info = hub_device_info(entry)
     hub_device = dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id,
-        identifiers=info["identifiers"],
-        manufacturer=info.get("manufacturer"),
-        model=info.get("model"),
-        name=info.get("name"),
-        configuration_url=info.get("configuration_url"),
+        identifiers=device_info_value(info, "identifiers"),
+        manufacturer=device_info_value(info, "manufacturer"),
+        model=device_info_value(info, "model"),
+        name=device_info_value(info, "name"),
+        configuration_url=device_info_value(info, "configuration_url"),
     )
     runtime.hub_device_id = hub_device.id
     await coordinator.async_refresh()
