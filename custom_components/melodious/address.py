@@ -14,7 +14,9 @@ from urllib.parse import urlsplit
 _SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*)://(.*)$")
 _BARE_HTTP_SCHEME_RE = re.compile(r"^https?:", re.IGNORECASE)
 _BRACKETED_NETLOC_RE = re.compile(r"^\[([^\]]+)\](?::(\d+))?$")
-_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+# Underscores are not valid in public DNS names, but many home routers hand
+# out names such as ``harmony_hub.lan`` and they resolve, so accept them.
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
 
 
 def normalize_hub_address(raw: Any) -> tuple[str, int | None]:

@@ -44,6 +44,45 @@ class NormalizeHubAddressTests(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(address.normalize_hub_address(raw), expected)
 
+    def test_accepts_underscore_names_that_resolve_on_home_networks(self):
+        cases = [
+            ("harmony_hub.lan", ("harmony_hub.lan", None)),
+            ("Harmony_Hub.LAN", ("harmony_hub.lan", None)),
+            ("http://harmony_hub.lan/", ("harmony_hub.lan", None)),
+            ("https://harmony_hub.lan:8443/status", ("harmony_hub.lan", 8443)),
+            ("harmony_hub.lan:8081", ("harmony_hub.lan", 8081)),
+            ("my_hub", ("my_hub", None)),
+            ("living_room.hub_1.lan", ("living_room.hub_1.lan", None)),
+            ("_hub.lan", ("_hub.lan", None)),
+            ("hub_.lan", ("hub_.lan", None)),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(address.normalize_hub_address(raw), expected)
+
+    def test_accepts_single_label_names(self):
+        cases = [
+            ("harmonyhub", ("harmonyhub", None)),
+            ("HarmonyHub", ("harmonyhub", None)),
+            ("http://harmonyhub/", ("harmonyhub", None)),
+            ("harmonyhub:8081", ("harmonyhub", 8081)),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(address.normalize_hub_address(raw), expected)
+
+    def test_accepts_local_names(self):
+        cases = [
+            ("harmonyhub.local", ("harmonyhub.local", None)),
+            ("Harmony-Hub.LOCAL", ("harmony-hub.local", None)),
+            ("harmony_hub.local", ("harmony_hub.local", None)),
+            ("http://harmonyhub.local:8080/", ("harmonyhub.local", 8080)),
+            ("harmonyhub.local.", ("harmonyhub.local", None)),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(address.normalize_hub_address(raw), expected)
+
     def test_strips_http_and_https_prefixes(self):
         cases = [
             ("http://192.168.1.50", ("192.168.1.50", None)),
@@ -167,6 +206,18 @@ class NormalizeHubAddressTests(unittest.TestCase):
             ".",
             "..",
             "a" * 64 + ".local",
+            # Underscores are allowed, but nothing else that can never be a host.
+            "harmony hub.lan",
+            "harmony_hub.lan extra",
+            "ftp://harmony_hub.lan",
+            "harmony_hub.lan:abc",
+            "harmony_hub.lan:0",
+            "user@harmony_hub.lan",
+            "user:pass@harmony_hub.lan",
+            "http:///harmony_hub",
+            "-bad_.local",
+            "bad_-.local",
+            "harmony!hub.lan",
         ]
         for raw in bad_inputs:
             with self.subTest(raw=raw):
@@ -207,6 +258,16 @@ class MigrateHubEntryDataTests(unittest.TestCase):
     def test_rejects_unrecoverable_host(self):
         with self.assertRaises(ValueError):
             address.migrate_hub_entry_data({"host": "http://", "port": 8080})
+
+    def test_underscore_host_migrates_without_changing_the_name(self):
+        new_data, new_uid, new_title = address.migrate_hub_entry_data(
+            {"host": "harmony_hub.lan", "port": 8080},
+            title="Melodious hub harmony_hub.lan",
+        )
+        self.assertEqual(new_data["host"], "harmony_hub.lan")
+        self.assertEqual(new_data["port"], 8080)
+        self.assertEqual(new_uid, "harmony_hub.lan")
+        self.assertEqual(new_title, "Melodious hub harmony_hub.lan")
 
 
 if __name__ == "__main__":

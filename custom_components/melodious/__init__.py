@@ -758,10 +758,19 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 default_port=DEFAULT_PORT,
             )
         except ValueError as err:
-            _LOGGER.error(
-                "Could not migrate Melodious hub address %r: %s", old_host, err
+            # A host the validator rejects may still work today, so never fail
+            # the migration (that leaves the entry in "migration error" until
+            # it is removed and re-added). Keep everything as it is and only
+            # mark it migrated; the registries are left alone.
+            _LOGGER.warning(
+                "Melodious hub address %r is not in the form the integration now "
+                "expects (%s); leaving it exactly as it is",
+                # Never log credentials from a stored "user:pass@host" address.
+                str(old_host).rpartition("@")[2],
+                err,
             )
-            return False
+            hass.config_entries.async_update_entry(entry, version=2)
+            return True
         update_kwargs: dict[str, Any] = {
             "data": new_data,
             "unique_id": new_unique_id,

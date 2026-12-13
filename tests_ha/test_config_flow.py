@@ -125,6 +125,10 @@ class FreshInstallFlowTests(unittest.IsolatedAsyncioTestCase):
             ("[::1]:8081", 8080, "::1", 8081),
             ("http://[2001:0db8::1]:8080/status", 8080, "2001:db8::1", 8080),
             ("  Harmony-Hub.Local  ", 9000, "harmony-hub.local", 9000),
+            ("harmony_hub.lan", 8080, "harmony_hub.lan", 8080),
+            ("http://Harmony_Hub.lan:8081/", 8080, "harmony_hub.lan", 8081),
+            ("harmonyhub", 8080, "harmonyhub", 8080),
+            ("harmonyhub.local", 8080, "harmonyhub.local", 8080),
         ]
         for raw_host, input_port, expected_host, expected_port in cases:
             with self.subTest(raw_host=raw_host):
@@ -141,7 +145,7 @@ class FreshInstallFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(hub_cls.call_args.args[1][CONF_PORT], expected_port)
 
     async def test_invalid_host_shows_plain_field_error_without_connecting(self):
-        for bad_host in ("", "   ", "http://", "https://", "not a host", "192.168.1.999", "192.168.1.50:abc", "ftp://192.168.1.50", "[not-ipv6]"):
+        for bad_host in ("", "   ", "http://", "https://", "not a host", "192.168.1.999", "192.168.1.50:abc", "ftp://192.168.1.50", "[not-ipv6]", "harmony hub.lan", "user@harmony_hub.lan", "harmony_hub.lan:abc"):
             with self.subTest(bad_host=bad_host):
                 flow, client, _created = make_flow()
                 payload = {**USER_INPUT, CONF_HOST: bad_host}
