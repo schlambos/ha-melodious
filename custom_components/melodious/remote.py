@@ -4,12 +4,6 @@ remote.send_command sends any hub device's command (IR, Bluetooth or Home
 Assistant-backed) by device and command name; remote.turn_on/turn_off start
 an activity or PowerOff. Learning and deleting commands stay in the
 Melodious app, so those features are not advertised.
-
-activity_list ends with PowerOff, the same list as the hub's Activity select,
-so a dropdown built from it (more-info, HomeKit, custom cards) can turn the
-hub off and always contains the value current_activity reports. The built-in
-Harmony remote leaves PowerOff out of its list, but its current_activity
-reads PowerOff when nothing runs, and turn_on takes PowerOff or -1.
 """
 
 from __future__ import annotations
@@ -49,19 +43,12 @@ from .catalogue import (
 from .coordinator import MelodiousCoordinator
 from .entity import hub_device_info
 from .hub import HubClient, HubError
-from .mirror import activity_options
 
 _LOGGER = logging.getLogger(__name__)
 
 PARALLEL_UPDATES = 0
 HOLD_REFRESH_SECONDS = 0.2
 ATTR_LAST_ACTIVITY = "last_activity"
-
-
-def _is_power_off(activity: Any) -> bool:
-    """PowerOff by name (any case) or by the hub's activity ID, -1."""
-    text = str(activity or "").strip()
-    return text == "-1" or text.casefold() == POWER_OFF.casefold()
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
@@ -97,7 +84,7 @@ class MelodiousRemote(CoordinatorEntity[MelodiousCoordinator], RemoteEntity, Res
 
     @property
     def activity_list(self) -> list[str]:
-        return activity_options(self._catalogue)
+        return [a.name for a in self._catalogue.activities]
 
     @property
     def is_on(self) -> bool:
@@ -132,11 +119,6 @@ class MelodiousRemote(CoordinatorEntity[MelodiousCoordinator], RemoteEntity, Res
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         catalogue = self._catalogue
-        if _is_power_off(kwargs.get(ATTR_ACTIVITY)):
-            # PowerOff is in activity_list, so a dropdown picks it through
-            # turn_on. Sent even when the hub reads off, like turn_off.
-            await self._run("-1")
-            return
         wanted = kwargs.get(ATTR_ACTIVITY) or self._last_activity
         activity = catalogue.activity(wanted) if wanted else None
         if activity is None and not kwargs.get(ATTR_ACTIVITY) and catalogue.activities:
