@@ -204,6 +204,19 @@ class MelodiousRuntime:
         own = getattr(reg_entry, "name", None) or getattr(reg_entry, "original_name", None)
         return str(own).strip() if own else None
 
+    def _last_known_name(self, entity_id: str | None = None, key: str | None = None) -> str | None:
+        """The name the hub (or the stored set) already has for this device.
+
+        An entity with no state at push time must keep that name rather
+        than being renamed to its raw entity id on the hub.
+        """
+        previous = self._previous()
+        for lookup in (entity_id, key):
+            device = previous.get(lookup) if lookup else None
+            if device and device.get("name"):
+                return str(device["name"])
+        return None
+
     def entities(self) -> list[Entity]:
         from homeassistant.helpers import entity_registry as er
 
@@ -216,14 +229,20 @@ class MelodiousRuntime:
             platform = reg_entry.platform if reg_entry else None
             command_name = self._command_name(reg_entry)
             if state is None:
-                out.append(Entity(entity_id, entity_id, available=False,
+                out.append(Entity(entity_id,
+                                 self._last_known_name(entity_id) or entity_id,
+                                 available=False,
                                  device_id=device_id, platform=platform,
                                  state=STATE_UNAVAILABLE, command_name=command_name))
                 continue
+            name = state.name
+            if state.state == STATE_UNAVAILABLE and (not name or name == entity_id):
+                # A restored unavailable state may carry no friendly name.
+                name = self._last_known_name(entity_id) or name
             out.append(
                 Entity(
                     entity_id,
-                    state.name,
+                    name,
                     # Scenes, scripts and buttons sit at "unknown" until used.
                     available=state.state != STATE_UNAVAILABLE,
                     supported_features=int(state.attributes.get("supported_features") or 0),
@@ -249,7 +268,8 @@ class MelodiousRuntime:
         for item in self.entry.options.get(CONF_DEVICES, []):
             device_id = item.get("device_id")
             device = dev_reg.async_get(device_id) if device_id else None
-            name = (device.name_by_user or device.name) if device else item.get("device_id")
+            name = (device.name_by_user or device.name) if device else (
+                self._last_known_name(key=item.get("key")) or item.get("device_id"))
             manufacturer = device.manufacturer if device else None
             model = device.model if device else None
             wanted = set(item.get("entities") or [])
@@ -258,9 +278,14 @@ class MelodiousRuntime:
                 if wanted and reg_entry.entity_id not in wanted:
                     continue
                 state = self.hass.states.get(reg_entry.entity_id)
+                member_name = state.name if state else (
+                    self._last_known_name(reg_entry.entity_id) or reg_entry.entity_id)
+                if state and state.state == STATE_UNAVAILABLE and (
+                        not member_name or member_name == reg_entry.entity_id):
+                    member_name = self._last_known_name(reg_entry.entity_id) or member_name
                 members.append(Entity(
                     reg_entry.entity_id,
-                    state.name if state else reg_entry.entity_id,
+                    member_name,
                     available=False if state is None else state.state != STATE_UNAVAILABLE,
                     supported_features=int((state.attributes.get("supported_features") or 0))
                     if state else 0,
@@ -370,6 +395,18 @@ class MelodiousRuntime:
                     device_set = self._build(warnings)
                 for warning in warnings:
                     _LOGGER.warning("Home Assistant device trimmed: %s", warning)
+                if self.sent is None and not device_set["devices"]:
+                    # A new entry, nothing picked yet: removing and re-adding
+                    # the integration lands here. The hub treats a set as the
+                    # whole list and deletes every Home Assistant device an
+                    # activity or button doesn't use, so sending "none" would
+                    # wipe what async_remove_entry left in place. The picked
+                    # devices reuse the hub's own (_hub_seed) once Configure
+                    # saves them.
+                    _LOGGER.info(
+                        "No Home Assistant devices are picked yet; leaving the "
+                        "hub's Home Assistant devices as they are")
+                    return
                 if not force and (device_set == self.sent or self._refused_recently(device_set)):
                     return
                 result = await self.client.commit(device_set)
