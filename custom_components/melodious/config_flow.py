@@ -15,6 +15,7 @@ from homeassistant.helpers import selector
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 
 from . import hub_client
+from .address import normalize_hub_address
 from .catalogue import Catalogue
 from .const import (
     CONF_DEVICES,
@@ -34,20 +35,31 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
-    VERSION = 1
+    VERSION = 2
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         placeholders = {"error": ""}
+        data: dict[str, Any] | None = None
         if user_input is not None:
-            data = {**user_input, CONF_HOST: str(user_input.get(CONF_HOST) or "").strip()}
+            data = {**user_input}
             data[CONF_HA_URL] = str(user_input.get(CONF_HA_URL) or "").strip().rstrip("/")
-            await self.async_set_unique_id(data[CONF_HOST])
-            self._abort_if_unique_id_configured()
+            try:
+                host, parsed_port = normalize_hub_address(user_input.get(CONF_HOST))
+            except ValueError:
+                errors[CONF_HOST] = "invalid_host"
+            else:
+                data[CONF_HOST] = host
+                if parsed_port is not None:
+                    data[CONF_PORT] = parsed_port
+                elif data.get(CONF_PORT) is None:
+                    data[CONF_PORT] = DEFAULT_PORT
+                await self.async_set_unique_id(data[CONF_HOST])
+                self._abort_if_unique_id_configured()
             # The hub can't verify Let's Encrypt certificates.
             if not data[CONF_HA_URL].startswith("http://"):
                 errors[CONF_HA_URL] = "http_only"
-            else:
+            if not errors:
                 try:
                     # A dry run: proves the hub has the device writer, saves nothing.
                     await hub_client(self.hass, data).commit({"devices": []}, dry_run=True)
@@ -74,7 +86,10 @@ class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
             guess = get_url(self.hass, allow_external=False, allow_ip=True, require_ssl=False)
         except NoURLAvailableError:
             guess = ""
-        defaults = user_input or {CONF_HA_URL: guess if guess.startswith("http://") else ""}
+        if data is not None and CONF_HOST not in errors:
+            defaults = data
+        else:
+            defaults = user_input or {CONF_HA_URL: guess if guess.startswith("http://") else ""}
         schema = vol.Schema(
             {
                 vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, "")): str,

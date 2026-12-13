@@ -8,6 +8,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.helpers.device_registry import DeviceInfo
 
+from .address import format_url_host
 from .catalogue import HubDevice
 from .const import DOMAIN
 
@@ -47,7 +48,7 @@ def hub_device_info(entry: ConfigEntry) -> DeviceInfo:
         manufacturer="Melodious",
         model="Harmony Hub",
         name=entry.title,
-        configuration_url=f"http://{entry.data[CONF_HOST]}:{entry.data[CONF_PORT]}",
+        configuration_url=f"http://{format_url_host(entry.data[CONF_HOST])}:{entry.data[CONF_PORT]}",
     )
 
 
