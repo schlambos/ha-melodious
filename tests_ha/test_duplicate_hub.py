@@ -374,13 +374,20 @@ class EntryOrderTests(unittest.TestCase):
         self.assertEqual([e.entry_id for e in ordered], ["z-entry", "b-entry", "a-entry"])
 
     def test_repair_issue_strings_name_both_entries(self):
+        seen = []
         for rel in ("custom_components/melodious/strings.json",
                     "custom_components/melodious/translations/en.json"):
             data = json.loads((ROOT / rel).read_text())
             issue = data["issues"]["duplicate_hub"]
-            self.assertIn("{active}", issue["description"])
-            self.assertIn("{passive}", issue["description"])
-            self.assertIn("Remove one", issue["description"])
+            desc = issue["description"]
+            self.assertIn("{active}", desc)
+            self.assertIn("{passive}", desc)
+            for placeholder in ("{active}", "{passive}"):
+                self.assertNotIn(f"'{placeholder}'", desc)
+                self.assertNotIn(f'"{placeholder}"', desc)
+            self.assertIn("Remove one", desc)
+            seen.append(issue)
+        self.assertEqual(seen[0], seen[1])
 
 
 if __name__ == "__main__":
