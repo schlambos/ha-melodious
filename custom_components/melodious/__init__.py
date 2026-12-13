@@ -27,12 +27,14 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
+from .address import migrate_hub_entry_data
 from .const import (
     CONF_DEVICES,
     CONF_ENTITIES,
     CONF_HA_URL,
     CONF_THEATER_LINKS,
     CONF_WEBHOOK_ID,
+    DEFAULT_PORT,
     DOMAIN,
     PUSH_DELAY_SECONDS,
     REFUSED_RETRY_SECONDS,
@@ -691,6 +693,92 @@ async def async_setup_entry(hass: HomeAssistant, entry: MelodiousConfigEntry) ->
 
 async def _async_options_updated(hass: HomeAssistant, entry: MelodiousConfigEntry) -> None:
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+def _migrate_registries(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    old_host: str,
+    new_host: str,
+    old_key: str,
+    new_key: str,
+) -> None:
+    """Keep device and entity registry identities aligned after host/unique_id normalisation."""
+    if (old_host == new_host and old_key == new_key) or not isinstance(
+        getattr(hass, "data", None), dict
+    ):
+        return
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    try:
+        dev_reg = dr.async_get(hass)
+        ent_reg = er.async_get(hass)
+    except (KeyError, AttributeError):
+        return
+
+    for device in dr.async_entries_for_config_entry(dev_reg, entry.entry_id):
+        updated_ids: set[tuple[str, str]] = set()
+        changed = False
+        for domain, identifier in device.identifiers:
+            if domain != DOMAIN:
+                updated_ids.add((domain, identifier))
+                continue
+            if old_key != new_key and identifier == old_key:
+                updated_ids.add((domain, new_key))
+                changed = True
+            elif old_host and old_host != new_host and identifier.startswith(f"{old_host}:"):
+                updated_ids.add((domain, f"{new_host}{identifier[len(old_host):]}"))
+                changed = True
+            else:
+                updated_ids.add((domain, identifier))
+        if changed:
+            dev_reg.async_update_device(device.id, new_identifiers=updated_ids)
+
+    if old_key != new_key:
+        prefix = f"{old_key}_"
+        for ent in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
+            if ent.unique_id.startswith(prefix):
+                new_ent_uid = f"{new_key}_{ent.unique_id[len(prefix):]}"
+                if ent_reg.async_get_entity_id(ent.domain, ent.platform, new_ent_uid) is None:
+                    ent_reg.async_update_entity(ent.entity_id, new_unique_id=new_ent_uid)
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate v1 entries with a raw or URL-form hub address to normalised host/port."""
+    if entry.version > 2:
+        return False
+    if entry.version < 2:
+        old_host = entry.data.get(CONF_HOST)
+        old_key = entry.unique_id or entry.entry_id
+        try:
+            new_data, new_unique_id, new_title = migrate_hub_entry_data(
+                entry.data,
+                title=entry.title,
+                default_port=DEFAULT_PORT,
+            )
+        except ValueError as err:
+            _LOGGER.error(
+                "Could not migrate Melodious hub address %r: %s", old_host, err
+            )
+            return False
+        update_kwargs: dict[str, Any] = {
+            "data": new_data,
+            "unique_id": new_unique_id,
+            "version": 2,
+        }
+        if new_title is not None and new_title != entry.title:
+            update_kwargs["title"] = new_title
+        hass.config_entries.async_update_entry(entry, **update_kwargs)
+        _migrate_registries(
+            hass,
+            entry,
+            str(old_host) if old_host is not None else "",
+            new_data[CONF_HOST],
+            old_key,
+            new_unique_id,
+        )
+    return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: MelodiousConfigEntry) -> bool:

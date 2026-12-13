@@ -15,7 +15,8 @@
     },
     "error": {
       "cannot_connect": "Could not use the hub: {error}",
-      "http_only": "Use a plain http:// address; the hub can't check https certificates."
+      "http_only": "Use a plain http:// address; the hub can't check https certificates.",
+      "invalid_host": "Enter the hub's IP address or hostname, like 192.168.1.50."
     },
     "abort": {
       "already_configured": "This hub is already set up."

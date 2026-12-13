@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 import aiohttp
 
+from .address import format_url_host
 from .catalogue import extract_state_version
 from .devices import hub_ha_devices
 
@@ -65,7 +66,7 @@ class HubClient:
         webhook_id: str | None = None,
     ) -> None:
         self._session = session
-        self._base = f"http://{host}:{port}"
+        self._base = f"http://{format_url_host(host)}:{port}"
         self._auth = aiohttp.BasicAuth(username, password or "") if username else None
         self._webhook_id = webhook_id
 

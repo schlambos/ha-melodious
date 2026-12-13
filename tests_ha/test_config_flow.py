@@ -3,15 +3,24 @@
 uv run --python 3.13 --with homeassistant==2026.1.2 python -m unittest discover -s tests_ha
 """
 
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from homeassistant.data_entry_flow import FlowResultType
+from homeassistant import config_entries, loader
+from homeassistant.const import CONF_HOST, CONF_PORT
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import AbortFlow, FlowResultType
+from homeassistant.helpers import frame
 
 from custom_components.melodious.config_flow import MelodiousConfigFlow
-from custom_components.melodious.const import CONF_ENTITIES, CONF_WEBHOOK_ID, DOMAIN
+from custom_components.melodious.const import CONF_ENTITIES, CONF_WEBHOOK_ID, DEFAULT_PORT, DOMAIN
 from custom_components.melodious.hub import HubError, HubRefused
+
+ROOT = Path(__file__).resolve().parents[1]
 
 USER_INPUT = {
     "host": "192.168.1.50",
@@ -98,6 +107,109 @@ class FreshInstallFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["type"], FlowResultType.FORM)
         self.assertEqual(result["errors"], {"base": "cannot_connect"})
         self.assertIn("bad credentials encoding", result["description_placeholders"]["error"])
+
+    async def test_version_is_bumped_for_host_migration(self):
+        self.assertEqual(MelodiousConfigFlow.VERSION, 2)
+
+    async def test_accepts_and_normalises_all_address_forms(self):
+        cases = [
+            ("http://192.168.1.50", 8080, "192.168.1.50", 8080),
+            ("https://192.168.1.50", 8080, "192.168.1.50", 8080),
+            ("192.168.1.50/", 8080, "192.168.1.50", 8080),
+            ("http://192.168.1.50/remote/page", 8080, "192.168.1.50", 8080),
+            ("192.168.1.50:8080", 8080, "192.168.1.50", 8080),
+            ("192.168.1.50:8081", 8080, "192.168.1.50", 8081),
+            ("http://192.168.1.50:8081/api", 8080, "192.168.1.50", 8081),
+            ("  http://192.168.1.50:8080/  ", 8080, "192.168.1.50", 8080),
+            ("[2001:db8::1]", 8080, "2001:db8::1", 8080),
+            ("[::1]:8081", 8080, "::1", 8081),
+            ("http://[2001:0db8::1]:8080/status", 8080, "2001:db8::1", 8080),
+            ("  Harmony-Hub.Local  ", 9000, "harmony-hub.local", 9000),
+        ]
+        for raw_host, input_port, expected_host, expected_port in cases:
+            with self.subTest(raw_host=raw_host):
+                flow, client, created = make_flow()
+                payload = {**USER_INPUT, CONF_HOST: raw_host, CONF_PORT: input_port}
+                with patch("custom_components.melodious.config_flow.hub_client", return_value=client) as hub_cls:
+                    result = await flow.async_step_user(payload)
+                self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
+                flow.async_set_unique_id.assert_awaited_once_with(expected_host)
+                self.assertEqual(created["data"][CONF_HOST], expected_host)
+                self.assertEqual(created["data"][CONF_PORT], expected_port)
+                self.assertEqual(created["title"], f"Melodious hub {expected_host}")
+                self.assertEqual(hub_cls.call_args.args[1][CONF_HOST], expected_host)
+                self.assertEqual(hub_cls.call_args.args[1][CONF_PORT], expected_port)
+
+    async def test_invalid_host_shows_plain_field_error_without_connecting(self):
+        for bad_host in ("", "   ", "http://", "https://", "not a host", "192.168.1.999", "192.168.1.50:abc", "ftp://192.168.1.50", "[not-ipv6]"):
+            with self.subTest(bad_host=bad_host):
+                flow, client, _created = make_flow()
+                payload = {**USER_INPUT, CONF_HOST: bad_host}
+                with patch("custom_components.melodious.config_flow.hub_client", return_value=client) as hub_cls, \
+                     patch("custom_components.melodious.config_flow.get_url", return_value=""):
+                    result = await flow.async_step_user(payload)
+                self.assertEqual(result["type"], FlowResultType.FORM)
+                self.assertEqual(result["errors"], {CONF_HOST: "invalid_host"})
+                flow.async_set_unique_id.assert_not_awaited()
+                hub_cls.assert_not_called()
+                client.commit.assert_not_awaited()
+
+    def test_translation_strings_explain_what_to_type_for_invalid_host(self):
+        for rel in ("custom_components/melodious/strings.json", "custom_components/melodious/translations/en.json"):
+            data = json.loads((ROOT / rel).read_text())
+            msg = data["config"]["error"]["invalid_host"]
+            self.assertIn("192.168.1.50", msg)
+            self.assertTrue(len(msg) > 10)
+
+    async def test_duplicate_hub_typed_two_ways_aborts_with_already_configured(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        hass = HomeAssistant(tmpdir.name)
+        try:
+            loader.async_setup(hass)
+            if hasattr(frame, "async_setup"):
+                frame.async_setup(hass)
+            hass.config_entries = config_entries.ConfigEntries(hass, {})
+            await hass.config_entries.async_initialize()
+            accepted = config_entries.ConfigEntry.__init__.__code__.co_varnames
+            fields = dict(
+                version=2, minor_version=1, domain=DOMAIN, title="Melodious hub 192.168.1.50",
+                data={CONF_HOST: "192.168.1.50", CONF_PORT: DEFAULT_PORT}, source="user", options={},
+                unique_id="192.168.1.50", discovery_keys={}, subentries_data=None,
+            )
+            existing = config_entries.ConfigEntry(**{k: v for k, v in fields.items() if k in accepted})
+            hass.config_entries._entries[existing.entry_id] = existing
+
+            flow = MelodiousConfigFlow()
+            flow.hass = hass
+            flow.flow_id = "dup-check"
+            flow.handler = DOMAIN
+            flow.context = {"source": "user"}
+            with patch("custom_components.melodious.config_flow.hub_client") as hub_cls:
+                with self.assertRaises(AbortFlow) as caught:
+                    await flow.async_step_user({**USER_INPUT, CONF_HOST: "http://192.168.1.50:8080/api"})
+            self.assertEqual(caught.exception.reason, "already_configured")
+            hub_cls.assert_not_called()
+
+            v6_fields = dict(
+                version=2, minor_version=1, domain=DOMAIN, title="Melodious hub 2001:db8::1",
+                data={CONF_HOST: "2001:db8::1", CONF_PORT: DEFAULT_PORT}, source="user", options={},
+                unique_id="2001:db8::1", discovery_keys={}, subentries_data=None,
+            )
+            existing_v6 = config_entries.ConfigEntry(**{k: v for k, v in v6_fields.items() if k in accepted})
+            hass.config_entries._entries[existing_v6.entry_id] = existing_v6
+            flow_v6 = MelodiousConfigFlow()
+            flow_v6.hass = hass
+            flow_v6.flow_id = "dup-check-v6"
+            flow_v6.handler = DOMAIN
+            flow_v6.context = {"source": "user"}
+            with patch("custom_components.melodious.config_flow.hub_client") as hub_cls:
+                with self.assertRaises(AbortFlow) as caught:
+                    await flow_v6.async_step_user({**USER_INPUT, CONF_HOST: "[2001:0db8::1]:8080"})
+            self.assertEqual(caught.exception.reason, "already_configured")
+            hub_cls.assert_not_called()
+        finally:
+            await hass.async_stop(force=True)
+            tmpdir.cleanup()
 
 
 if __name__ == "__main__":
