@@ -370,6 +370,18 @@ class MelodiousRuntime:
                     device_set = self._build(warnings)
                 for warning in warnings:
                     _LOGGER.warning("Home Assistant device trimmed: %s", warning)
+                if self.sent is None and not device_set["devices"]:
+                    # A new entry, nothing picked yet: removing and re-adding
+                    # the integration lands here. The hub treats a set as the
+                    # whole list and deletes every Home Assistant device an
+                    # activity or button doesn't use, so sending "none" would
+                    # wipe what async_remove_entry left in place. The picked
+                    # devices reuse the hub's own (_hub_seed) once Configure
+                    # saves them.
+                    _LOGGER.info(
+                        "No Home Assistant devices are picked yet; leaving the "
+                        "hub's Home Assistant devices as they are")
+                    return
                 if not force and (device_set == self.sent or self._refused_recently(device_set)):
                     return
                 result = await self.client.commit(device_set)

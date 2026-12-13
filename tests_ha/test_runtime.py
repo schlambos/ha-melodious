@@ -14,7 +14,13 @@ from custom_components.melodious import MelodiousRuntime
 from custom_components.melodious.config_flow import MelodiousOptionsFlow
 from custom_components.melodious.const import REFUSED_RETRY_SECONDS
 from custom_components.melodious.hub import HubRefused
-from custom_components.melodious.devices import DeviceGroup, Entity
+from custom_components.melodious.devices import (
+    MP_TURN_OFF,
+    MP_TURN_ON,
+    DeviceGroup,
+    Entity,
+    build_device_set,
+)
 from custom_components.melodious.webos import INPUTS, VOLUME, FOREGROUND
 
 ENTITY = "media_player.tv"
@@ -392,6 +398,94 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             salon_spec = next(d for d in payload["devices"] if d.get("name") == "Salon")
             self.assertEqual(salon_spec["key"], "scene.salon_legacy")
             notif.async_dismiss.assert_any_call(self.hass, "melodious_test_retained")
+
+    def _hub_with_lamp(self):
+        """A hub that already has one Home Assistant device, as after a remove."""
+        self.entry.data = {"ha_url": "http://ha", "webhook_id": "hook"}
+        lamp = Entity("light.lamp", "Lamp", state="on")
+        on_hub = build_device_set(self.runtime.webhook_url, [lamp])["devices"]
+        self.assertEqual([d["entity"] for d in on_hub], ["light.lamp"])
+        client = self.runtime.client
+        client.device_names = AsyncMock(return_value=set())
+        client.ha_devices = AsyncMock(return_value=on_hub)
+        client.features = AsyncMock(return_value={"ha-devices-v2"})
+        client.commit = AsyncMock(return_value={"ok": True, "changed": False})
+        self.runtime.store.async_save = AsyncMock()
+        self.runtime.schedule_state_push = lambda immediate=False: None
+        self.runtime.groups = lambda: []
+        return lamp, on_hub
+
+    async def test_a_re_added_entry_with_nothing_selected_leaves_the_hubs_devices_alone(self):
+        # Removing the integration keeps the hub's devices (async_remove_entry),
+        # but the re-added entry has no selection and no stored set, and its
+        # first push at start is forced. Sent as it stood, that set is "no Home
+        # Assistant devices": the hub deletes every one no activity or button
+        # uses, and the protocol with them.
+        lamp, on_hub = self._hub_with_lamp()
+        self.runtime.sent = None  # new entry: nothing in its Store
+        self.runtime.entities = lambda: []
+        with patch("custom_components.melodious.persistent_notification"):
+            await self.runtime.async_push(force=True)
+        self.runtime.client.commit.assert_not_awaited()
+        self.runtime.store.async_save.assert_not_awaited()
+        self.assertIsNone(self.runtime.sent)
+
+    async def test_the_re_added_entry_reuses_the_hubs_device_when_it_is_picked_again(self):
+        lamp, on_hub = self._hub_with_lamp()
+        self.runtime.sent = None
+        self.runtime.entities = lambda: []
+        with patch("custom_components.melodious.persistent_notification"):
+            await self.runtime.async_push(force=True)
+            # Configure: the same entity is ticked again, the options reload.
+            self.runtime.entities = lambda: [lamp]
+            await self.runtime.async_push(force=True)
+        self.runtime.client.commit.assert_awaited_once()
+        pushed = self.runtime.client.commit.await_args.args[0]["devices"]
+        self.assertEqual(pushed, on_hub)  # one device, same name and commands
+
+    async def test_clearing_the_selection_of_a_pushed_entry_still_removes_its_devices(self):
+        # Unticking everything in Configure is how devices come off the hub.
+        lamp, on_hub = self._hub_with_lamp()
+        self.runtime.sent = {"webhook": self.runtime.webhook_url, "devices": on_hub}
+        self.runtime.entities = lambda: []
+        with patch("custom_components.melodious.persistent_notification"):
+            await self.runtime.async_push(force=True)
+        self.runtime.client.commit.assert_awaited_once()
+        self.assertEqual(self.runtime.client.commit.await_args.args[0]["devices"], [])
+
+    async def test_restart_with_the_tv_unavailable_commits_the_device_unchanged(self):
+        # HA#29: HA's own webOS entity is unavailable while it reconnects. The
+        # stored set is loaded, the forced push at start rebuilds the device
+        # from it, and nothing is dropped, renamed or logged as a problem.
+        self.entry.data = {"ha_url": "http://ha", "webhook_id": "hook"}
+        up = Entity(ENTITY, "LG", supported_features=MP_TURN_ON | MP_TURN_OFF,
+                    state="on", platform="webostv")
+        first = build_device_set(self.runtime.webhook_url, [up])
+        self.assertEqual(len(first["devices"]), 1)
+        client = self.runtime.client
+        client.device_names = AsyncMock(return_value=set())
+        client.features = AsyncMock(return_value={"ha-devices-v2"})
+        client.commit = AsyncMock(return_value={"ok": True, "changed": False})
+        self.runtime.store.async_save = AsyncMock()
+        self.runtime.schedule_state_push = lambda immediate=False: None
+        self.runtime.groups = lambda: []
+        self.runtime.sent = first  # what the Store held
+        self.runtime.entities = lambda: [Entity(
+            ENTITY, "LG", available=False, state="unavailable", platform="webostv")]
+        with patch("custom_components.melodious.persistent_notification") as notif, \
+                self.assertNoLogs("custom_components.melodious", level="WARNING"):
+            await self.runtime.async_push(force=True)
+        self.assertEqual(client.commit.await_args.args[0], first)
+        notif.async_create.assert_not_called()
+
+    async def test_an_unavailable_or_missing_tv_is_never_read_and_never_logged(self):
+        # The webOS observations only call HA's service while the TV is on.
+        for state in (SimpleNamespace(state="unavailable", attributes={}), None):
+            with self.subTest(state=state):
+                self.hass.states.get.return_value = state
+                with self.assertNoLogs("custom_components.melodious", level="DEBUG"):
+                    await self.runtime.async_refresh_webos()
+                self.hass.services.async_call.assert_not_awaited()
 
     async def test_push_warns_when_the_hub_stored_a_different_webhook(self):
         # #36: the hub answers a commit with the webhook target it stored.
