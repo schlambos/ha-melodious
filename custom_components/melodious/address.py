@@ -109,6 +109,54 @@ def normalize_hub_address(raw: Any) -> tuple[str, int | None]:
     return ascii_host, port
 
 
+def normalize_hub_id(value: Any) -> str | None:
+    """The hub's reported Hub ID (``hubId`` in GET /api/version), or None.
+
+    The hub answers with the contents of its hub_id file, or an empty
+    string when it has none, and older hubs have no /api/version at all.
+    A hand-edited file may carry leading zeros; an all-digit ID compares
+    by number so those still match.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return text.lstrip("0") or None
+    return text
+
+
+def hub_host_port(host: Any, port: Any, default_port: int = 8080) -> str:
+    """Fallback hub identity: the normalised ``host:port``.
+
+    A stored host the normaliser rejects (kept untouched by the #44
+    migration) falls back to the raw stored text so the key stays stable.
+    """
+    try:
+        normalised, parsed_port = normalize_hub_address(host)
+    except (TypeError, ValueError):
+        normalised, parsed_port = str(host if host is not None else "").strip(), None
+    effective_port = parsed_port if parsed_port is not None else port
+    if effective_port is None:
+        effective_port = default_port
+    return f"{normalised}:{effective_port}"
+
+
+def hubs_match(first: tuple[str | None, str], second: tuple[str | None, str]) -> bool:
+    """Whether two ``(hub_id, host:port)`` identities are the same hub.
+
+    When both sides report a Hub ID it decides: a replacement hub at the
+    same address is a different hub. When either side has none, the
+    normalised host:port is the only signal there is.
+    """
+    first_id, first_key = first
+    second_id, second_key = second
+    if first_id and second_id:
+        return first_id == second_id
+    return first_key == second_key
+
+
 def format_url_host(host: str) -> str:
     """Wrap an IPv6 literal in brackets for URLs; leave IPv4 and hostnames bare."""
     if ":" in host and not host.startswith("["):

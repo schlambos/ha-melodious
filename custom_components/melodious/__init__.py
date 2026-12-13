@@ -27,7 +27,7 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
-from .address import migrate_hub_entry_data
+from .address import hub_host_port, hubs_match, migrate_hub_entry_data, normalize_hub_id
 from .const import (
     CONF_DEVICES,
     CONF_ENTITIES,
@@ -56,7 +56,7 @@ from .devices import (
     skip_reason,
 )
 from .entity import device_info_value, hub_device_info
-from .hub import HubClient, HubError, HubRefused, mask_webhook_id, redact_secrets
+from .hub import HubClient, HubError, HubRefused, fetch_hub_id, mask_webhook_id, redact_secrets
 from .webos import POLL_SECONDS, WebOSObservations
 
 _LOGGER = logging.getLogger(__name__)
@@ -125,6 +125,37 @@ def webhook_mismatch_detail(stored: str, sent: str) -> str:
     return "the targets differ"
 
 
+def _domain_entries(hass: HomeAssistant) -> list[ConfigEntry]:
+    """Melodious entries HA knows, minus disabled ones; [] when unavailable."""
+    async_entries = getattr(getattr(hass, "config_entries", None), "async_entries", None)
+    if not callable(async_entries):
+        return []
+    try:
+        return [entry for entry in async_entries(DOMAIN)
+                if getattr(entry, "disabled_by", None) is None]
+    except Exception:
+        return []
+
+
+def _entry_order_key(entry: ConfigEntry, index: int) -> tuple[float, int, str]:
+    """Creation order for duplicate arbitration: oldest first.
+
+    ``created_at`` decides; the entry's place in HA's entry list and then
+    its entry_id break ties. HA mints entry_ids as time-ordered ULIDs, so
+    legacy entries whose created_at is their load time still order by
+    creation, identically on every restart.
+    """
+    created_at = getattr(entry, "created_at", None)
+    timestamp = created_at.timestamp() if hasattr(created_at, "timestamp") else 0.0
+    return (timestamp, index, str(getattr(entry, "entry_id", "") or ""))
+
+
+def _entry_hub_key(entry: ConfigEntry) -> str:
+    """An entry's fallback identity: its normalised stored host:port."""
+    data = getattr(entry, "data", {}) or {}
+    return hub_host_port(data.get(CONF_HOST), data.get(CONF_PORT), DEFAULT_PORT)
+
+
 class MelodiousRuntime:
     """Keeps the hub's Home Assistant devices in step with the exposed entities."""
 
@@ -154,6 +185,14 @@ class MelodiousRuntime:
         # The hub's device-registry id, which mirrored devices link to.
         self.hub_device_id: str | None = None
         self.webos = WebOSObservations(self._read_webos, self._webos_is_on)
+        # Duplicate-hub guard: this hub's reported Hub ID (None until asked,
+        # or when the hub reports none) and whether an older entry already
+        # serves the same hub. A passive entry pushes nothing to the hub;
+        # see _async_refresh_duplicate_state.
+        self.hub_id: str | None = None
+        self._passive = False
+        self._active_entry_id: str | None = None
+        self._duplicate_issue_for: str | None = None
 
     def _webos_is_on(self, entity_id: str) -> bool:
         state = self.hass.states.get(entity_id)
@@ -195,6 +234,152 @@ class MelodiousRuntime:
     async def async_load(self) -> None:
         self.sent = await self.store.async_load()
         self.allowed = allowed_values(self.sent or {})
+
+    async def _async_other_hub_id(self, entry: ConfigEntry) -> str | None:
+        """Another entry's Hub ID: its runtime's cache, else ask its hub."""
+        cached = normalize_hub_id(
+            getattr(getattr(entry, "runtime_data", None), "hub_id", None))
+        if cached is not None:
+            return cached
+        try:
+            client = hub_client(self.hass, entry.data)
+        except Exception:
+            return None
+        return await fetch_hub_id(client)
+
+    @callback
+    def _raise_duplicate_issue(self, active_entry: ConfigEntry) -> None:
+        if not isinstance(getattr(self.hass, "data", None), dict):
+            return
+        from homeassistant.helpers import issue_registry as ir
+
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            f"duplicate_hub_{self.entry.entry_id}",
+            is_fixable=False,
+            is_persistent=True,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="duplicate_hub",
+            translation_placeholders={
+                "active": str(getattr(active_entry, "title", "") or active_entry.entry_id),
+                "passive": str(getattr(self.entry, "title", "") or self.entry.entry_id),
+            },
+        )
+        self._duplicate_issue_for = active_entry.entry_id
+
+    def _duplicate_issue_exists(self) -> bool:
+        """Whether the repair issue is actually in the registry.
+
+        Loading the registry replaces its issues with the stored ones, so
+        an issue raised during setup may not survive a late load; the
+        passive heartbeat re-raises it when it is missing. When the
+        registry cannot be asked (test doubles), assume it is there.
+        """
+        try:
+            from homeassistant.helpers import issue_registry as ir
+
+            issue = ir.async_get(self.hass).async_get_issue(
+                DOMAIN, f"duplicate_hub_{self.entry.entry_id}")
+        except Exception:
+            return True
+        return bool(issue and issue.active)
+
+    @callback
+    def _clear_duplicate_issue(self) -> None:
+        if self._duplicate_issue_for is None:
+            return
+        self._duplicate_issue_for = None
+        if not isinstance(getattr(self.hass, "data", None), dict):
+            return
+        from homeassistant.helpers import issue_registry as ir
+
+        ir.async_delete_issue(self.hass, DOMAIN, f"duplicate_hub_{self.entry.entry_id}")
+
+    def _become_active(self) -> None:
+        was_passive = self._passive
+        self._passive = False
+        self._active_entry_id = None
+        self._clear_duplicate_issue()
+        if was_passive:
+            _LOGGER.info(
+                "Entry %r is the only Melodious entry left for its hub and is active again",
+                self.entry.title,
+            )
+
+    async def _async_refresh_duplicate_state(self) -> bool:
+        """Re-settle which entry for this hub may push; True when passive.
+
+        Two entries for one hub (typed, say, once as an IP and once as a
+        hostname) each force-push a replacement device set and flip the
+        hub's stored webhook, deleting each other's devices in turn. So:
+        the hub is identified by the Hub ID it reports in /api/version,
+        falling back to the normalised host:port when it reports none; the
+        oldest entry for it (by creation) stays active and every other one
+        goes passive — no device sets, no state pushes, no webhook updates,
+        and webhook commands are not run. A passive entry's entities still
+        read hub state and still send commands to the hub (its remote and
+        mirrored-device buttons): those are read-only or one-shot user
+        actions that cannot overwrite the active entry's device set.
+        Nothing stored is merged, moved or deleted; the user removes the
+        duplicate, and the remaining entry picks up pushing on its own.
+        """
+        entries = _domain_entries(self.hass)
+        if len(entries) <= 1:
+            self._become_active()
+            return False
+        if self.hub_id is None:
+            self.hub_id = await fetch_hub_id(self.client)
+        own_id = self.entry.entry_id
+        ordered = sorted(enumerate(entries),
+                         key=lambda pair: _entry_order_key(pair[1], pair[0]))
+        if all(other.entry_id != own_id for _index, other in ordered):
+            ordered.append((len(ordered), self.entry))
+        candidates: list[tuple[ConfigEntry, str | None]] = []
+        for _index, other in ordered:
+            if other.entry_id == own_id:
+                candidates.append((other, self.hub_id))
+                continue
+            # With no Hub ID of our own the fallback decides anyway, so
+            # asking the other hub cannot change the answer.
+            other_id = await self._async_other_hub_id(other) if self.hub_id else None
+            if hubs_match((self.hub_id, _entry_hub_key(self.entry)),
+                          (other_id, _entry_hub_key(other))):
+                candidates.append((other, other_id))
+        # ordered is oldest first, so candidates[0] is the senior entry.
+        active_entry, _active_id = candidates[0]
+        if active_entry.entry_id == own_id:
+            self._become_active()
+            return False
+        matched_by = "Hub ID" if self.hub_id and _active_id else "host:port"
+        newly = not self._passive or self._active_entry_id != active_entry.entry_id
+        self._passive = True
+        self._active_entry_id = active_entry.entry_id
+        if newly:
+            _LOGGER.warning(
+                "Two Melodious entries point at the same hub (matched by %s): %r and %r. "
+                "Only the oldest entry (%r) sends devices and state to the hub; %r stays "
+                "passive and will not overwrite them. Remove the duplicate entry in "
+                "Settings > Devices & services.",
+                matched_by,
+                active_entry.title,
+                self.entry.title,
+                active_entry.title,
+                self.entry.title,
+            )
+            self._raise_duplicate_issue(active_entry)
+        elif self._duplicate_issue_for != active_entry.entry_id \
+                or not self._duplicate_issue_exists():
+            self._raise_duplicate_issue(active_entry)
+        return True
+
+    async def _async_promote_after_removal(self) -> None:
+        """After a duplicate entry was removed: push if this entry took over."""
+        if not self._passive:
+            return
+        if await self._async_refresh_duplicate_state():
+            return
+        await self.async_push(force=True)
 
     @staticmethod
     def _command_name(reg_entry: Any) -> str | None:
@@ -351,7 +536,7 @@ class MelodiousRuntime:
 
     @callback
     def _schedule_push_if_changed(self) -> None:
-        if self._timer is not None or self.sent is None:
+        if self._passive or self._timer is not None or self.sent is None:
             return
         device_set = self._build()
         if device_set != self.sent and not self._refused_recently(device_set):
@@ -359,6 +544,13 @@ class MelodiousRuntime:
 
     async def async_push(self, force: bool = False) -> None:
         """Send the set to the hub. The hub saves nothing when it hasn't changed."""
+        was_passive = self._passive
+        if await self._async_refresh_duplicate_state():
+            return
+        if was_passive:
+            # Just took over from a removed duplicate: the hub's set and
+            # stored webhook may be the other entry's, so send ours.
+            force = True
         self._cancel_timer()
         warnings: list[str] = []
         async with self._lock:
@@ -507,7 +699,7 @@ class MelodiousRuntime:
     @callback
     def schedule_state_push(self, immediate: bool = False) -> None:
         """Push now if the last push was long enough ago, else once the interval is up."""
-        if self._state_timer is not None or self.sent is None:
+        if self._passive or self._state_timer is not None or self.sent is None:
             return
         now = time.monotonic()
         elapsed = now - self._last_state_push
@@ -528,13 +720,46 @@ class MelodiousRuntime:
             self.hass, self.async_push_state(), f"{DOMAIN} state push"
         )
 
+    def _duplicate_check_stale(self) -> bool:
+        """Whether duplicate arbitration may be unresolved: several entries
+        exist and some hub's Hub ID is still unknown (unreachable when its
+        entry set up, not loaded yet, or a hub with no /api/version)."""
+        entries = _domain_entries(self.hass)
+        if len(entries) <= 1:
+            return False
+        if self.hub_id is None:
+            return True
+        return any(
+            normalize_hub_id(getattr(getattr(other, "runtime_data", None), "hub_id", None))
+            is None
+            for other in entries
+            if other.entry_id != self.entry.entry_id
+        )
+
     @callback
     def _heartbeat_fired(self, _now: Any) -> None:
+        if self._passive or self._duplicate_check_stale():
+            # Passive (a removal may have freed this entry), or unable to
+            # tell duplicates apart yet: re-settle in the background, at
+            # most once a heartbeat.
+            self.entry.async_create_background_task(
+                self.hass, self._async_duplicate_heartbeat(), f"{DOMAIN} duplicate check",
+            )
+            return
+        self.schedule_state_push(immediate=True)
+
+    async def _async_duplicate_heartbeat(self) -> None:
+        was_passive = self._passive
+        if await self._async_refresh_duplicate_state():
+            return
+        if was_passive:
+            await self.async_push(force=True)
+            return
         self.schedule_state_push(immediate=True)
 
     async def async_push_state(self) -> None:
         """Push one batched volatile state snapshot for all exposed devices."""
-        if self.sent is None:
+        if self._passive or self.sent is None:
             return
         async with self._state_lock:
             now = time.monotonic()
@@ -581,6 +806,14 @@ class MelodiousRuntime:
     @callback
     def run(self, device_key: str, value: str) -> None:
         """Run one webhook call, without waiting: the hub drops IP commands queued over 500 ms."""
+        if self._passive:
+            # The hub's devices and webhook target belong to the active
+            # entry; a passive entry must not act on commands for them.
+            _LOGGER.warning(
+                "Ignoring %s for %s: this entry is passive because another "
+                "Melodious entry already serves this hub",
+                self.log_safe(value), self.log_safe(device_key))
+            return
         if value not in self.allowed.get(device_key, set()):
             _LOGGER.warning(
                 "Ignoring %s for %s: not a command Melodious set up",
@@ -717,6 +950,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: MelodiousConfigEntry) ->
         hass, runtime._webos_poll_fired, timedelta(seconds=POLL_SECONDS),
     ))
 
+    # Duplicate guard before anything can push: a passive entry still gets
+    # its entities (they read state and send one-shot commands), but sends
+    # no device sets or state and never updates the hub's stored webhook.
+    await runtime._async_refresh_duplicate_state()
+    entry.async_on_unload(runtime._clear_duplicate_issue)
+
     async def push_when_started(_hass: HomeAssistant) -> None:
         # Once per start: the hub may have been reset since the last push.
         await runtime.async_refresh_webos()
@@ -839,3 +1078,19 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     Unticking a device in Configure is how one comes off the hub.
     """
     await Store(hass, 1, f"{DOMAIN}.{entry.entry_id}").async_remove()
+    runtime = getattr(entry, "runtime_data", None)
+    clear_issue = getattr(runtime, "_clear_duplicate_issue", None)
+    if callable(clear_issue):
+        clear_issue()
+    # A survivor that was passive only because of this entry takes over
+    # without a restart (the heartbeat would catch it too, but not at once).
+    for survivor in _domain_entries(hass):
+        if survivor.entry_id == entry.entry_id:
+            continue
+        survivor_runtime = getattr(survivor, "runtime_data", None)
+        if not getattr(survivor_runtime, "_passive", False):
+            continue
+        create_task = getattr(survivor, "async_create_background_task", None)
+        promote = getattr(survivor_runtime, "_async_promote_after_removal", None)
+        if callable(create_task) and callable(promote):
+            create_task(hass, promote(), f"{DOMAIN} duplicate check")
