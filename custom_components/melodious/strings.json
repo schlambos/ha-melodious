@@ -65,5 +65,11 @@
       "mirror_loop": "These devices are mirrored from this hub and can't be pushed back to it: {devices}.",
       "unknown_device": "A selected hub device no longer exists. Select it again."
     }
+  },
+  "issues": {
+    "duplicate_hub": {
+      "title": "Two Melodious entries for the same hub",
+      "description": "'{active}' and '{passive}' both point at the same Melodious hub. Only the older entry ({active}) sends devices and state to the hub; {passive} stays passive so the two cannot overwrite each other's devices. Remove one of the two entries in Settings > Devices & services. Nothing was merged or changed for you."
+    }
   }
 }

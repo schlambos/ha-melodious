@@ -15,7 +15,7 @@ from homeassistant.helpers import selector
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 
 from . import hub_client
-from .address import normalize_hub_address
+from .address import hub_host_port, hubs_match, normalize_hub_address, normalize_hub_id
 from .catalogue import Catalogue
 from .const import (
     CONF_DEVICES,
@@ -28,7 +28,7 @@ from .const import (
     DOMAIN,
 )
 from .devices import SUPPORTED_DOMAINS
-from .hub import HubError, HubRefused
+from .hub import HubError, HubRefused, fetch_hub_id
 from .mirror import mirror_picker_options
 
 _LOGGER = logging.getLogger(__name__)
@@ -41,6 +41,7 @@ class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         placeholders = {"error": ""}
         data: dict[str, Any] | None = None
+        entered_client = None
         if user_input is not None:
             data = {**user_input}
             data[CONF_HA_URL] = str(user_input.get(CONF_HA_URL) or "").strip().rstrip("/")
@@ -56,13 +57,26 @@ class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
                     data[CONF_PORT] = DEFAULT_PORT
                 await self.async_set_unique_id(data[CONF_HOST])
                 self._abort_if_unique_id_configured()
+                # The same hub under a different address (hostname vs IP)
+                # has a different unique_id but the same Hub ID: refuse it
+                # too, or the two entries would fight over the one hub.
+                # A client that cannot even be built is left for the dry
+                # run below to report in the form.
+                try:
+                    entered_client = hub_client(self.hass, data)
+                except Exception:
+                    entered_client = None
+                if entered_client is not None and await self._async_hub_already_configured(
+                        data, await fetch_hub_id(entered_client)):
+                    return self.async_abort(reason="already_configured")
             # The hub can't verify Let's Encrypt certificates.
             if not data[CONF_HA_URL].startswith("http://"):
                 errors[CONF_HA_URL] = "http_only"
             if not errors:
                 try:
                     # A dry run: proves the hub has the device writer, saves nothing.
-                    await hub_client(self.hass, data).commit({"devices": []}, dry_run=True)
+                    client = entered_client or hub_client(self.hass, data)
+                    await client.commit({"devices": []}, dry_run=True)
                 except HubRefused:
                     pass  # It answered; an activity just uses a device already there.
                 except HubError as err:
@@ -104,6 +118,47 @@ class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="user", data_schema=schema, errors=errors, description_placeholders=placeholders
         )
+
+    async def _async_hub_already_configured(
+        self, data: dict[str, Any], entered_hub_id: str | None
+    ) -> bool:
+        """Whether an existing entry already serves the hub being added.
+
+        Matched by Hub ID when both hubs report one (the entered address
+        may be a hostname for a hub set up by IP), else by normalised
+        host:port. An existing hub that cannot be asked simply has no ID
+        to compare.
+        """
+        async_entries = getattr(
+            getattr(self.hass, "config_entries", None), "async_entries", None)
+        if not callable(async_entries):
+            return False
+        try:
+            entries = [entry for entry in async_entries(DOMAIN)
+                       if getattr(entry, "disabled_by", None) is None]
+        except Exception:
+            return False
+        entered = (
+            entered_hub_id,
+            hub_host_port(data.get(CONF_HOST), data.get(CONF_PORT), DEFAULT_PORT),
+        )
+        for other in entries:
+            other_id = normalize_hub_id(
+                getattr(getattr(other, "runtime_data", None), "hub_id", None))
+            # With no Hub ID from the entered hub the fallback decides
+            # anyway, so asking the existing hub cannot change the answer.
+            if other_id is None and entered_hub_id is not None:
+                try:
+                    other_client = hub_client(self.hass, other.data)
+                except Exception:
+                    other_client = None
+                other_id = await fetch_hub_id(other_client)
+            other_data = getattr(other, "data", {}) or {}
+            other_key = hub_host_port(
+                other_data.get(CONF_HOST), other_data.get(CONF_PORT), DEFAULT_PORT)
+            if hubs_match(entered, (other_id, other_key)):
+                return True
+        return False
 
     @staticmethod
     @callback

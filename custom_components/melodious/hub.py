@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 import aiohttp
 
-from .address import format_url_host
+from .address import format_url_host, normalize_hub_id
 from .catalogue import extract_state_version
 from .devices import hub_ha_devices
 
@@ -51,6 +51,21 @@ class HubError(Exception):
 
 class HubRefused(HubError):
     """The hub's writer refused the device set (HTTP 422); retrying won't help."""
+
+
+async def fetch_hub_id(client: Any) -> str | None:
+    """Best-effort Hub ID from a client; None when it has none or cannot say.
+
+    Identity checks run inside setup and the config flow, where a hub that
+    cannot answer must fall back to host:port rather than break either.
+    """
+    hub_id = getattr(client, "hub_id", None)
+    if not callable(hub_id):
+        return None
+    try:
+        return normalize_hub_id(await hub_id())
+    except Exception:
+        return None
 
 
 class HubClient:
@@ -106,13 +121,31 @@ class HubClient:
         except (aiohttp.ClientError, TimeoutError) as err:
             raise HubError(self._redact(f"could not reach the hub: {err}")) from err
 
-    async def features(self) -> set[str]:
-        """Feature flags from GET /api/version; empty when the hub predates it."""
+    async def version(self) -> dict:
+        """GET /api/version as a dict; empty when the hub predates it (404)."""
         try:
             version = await self._request("GET", "/api/version")
         except HubError:
-            return set()
-        return set(version.get("features") or [])
+            return {}
+        return version if isinstance(version, dict) else {}
+
+    async def hub_id(self, timeout: int = 5) -> str | None:
+        """The hub's own Hub ID from GET /api/version; None when it has none.
+
+        This is the hub's identity, not its address: the same hub keeps it
+        at any IP or hostname, and a different hub at the same address
+        reports a different one. Older hubs (no /api/version) and hubs
+        whose hub_id file is unreadable answer with nothing usable.
+        """
+        try:
+            version = await self._request("GET", "/api/version", timeout=timeout)
+        except HubError:
+            return None
+        return normalize_hub_id(version.get("hubId") if isinstance(version, dict) else None)
+
+    async def features(self) -> set[str]:
+        """Feature flags from GET /api/version; empty when the hub predates it."""
+        return set((await self.version()).get("features") or [])
 
     async def device_names(self) -> set[str]:
         """Names of the hub's devices that aren't Home Assistant devices."""

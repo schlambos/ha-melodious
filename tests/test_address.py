@@ -270,5 +270,60 @@ class MigrateHubEntryDataTests(unittest.TestCase):
         self.assertEqual(new_title, "Melodious hub harmony_hub.lan")
 
 
+class HubIdentityTests(unittest.TestCase):
+    """Two entries for one hub must be recognised whatever address was typed."""
+
+    def test_normalizes_the_reported_hub_id(self):
+        self.assertEqual(address.normalize_hub_id("12345678"), "12345678")
+        self.assertEqual(address.normalize_hub_id(" 12345678\n"), "12345678")
+        self.assertEqual(address.normalize_hub_id(12345678), "12345678")
+        # A hub file edited by hand may carry leading zeros; it is the same hub.
+        self.assertEqual(address.normalize_hub_id("0012345678"), "12345678")
+        self.assertEqual(address.normalize_hub_id("12345678-sim"), "12345678-sim")
+
+    def test_a_hub_reporting_no_id_is_none(self):
+        for value in (None, "", "   ", 0):
+            with self.subTest(value=value):
+                self.assertIsNone(address.normalize_hub_id(value))
+
+    def test_fallback_key_is_the_normalised_host_and_port(self):
+        self.assertEqual(
+            address.hub_host_port("192.168.1.50", 8080), "192.168.1.50:8080")
+        self.assertEqual(
+            address.hub_host_port("http://192.168.1.50/", 8080), "192.168.1.50:8080")
+        self.assertEqual(
+            address.hub_host_port("192.168.1.50:8081", 8080), "192.168.1.50:8081")
+        self.assertEqual(
+            address.hub_host_port("Hub.Local.", None), "hub.local:8080")
+        self.assertEqual(
+            address.hub_host_port("[2001:0db8::1]:8080", 9090), "2001:db8::1:8080")
+
+    def test_fallback_key_keeps_an_unnormalisable_stored_host_usable(self):
+        # #44 deliberately leaves un-normalisable stored hosts untouched; the
+        # fallback must still produce a stable key from what is stored.
+        self.assertEqual(address.hub_host_port("ftp://hub.local", 9090), "ftp://hub.local:9090")
+        self.assertEqual(address.hub_host_port(None, None), ":8080")
+
+    def test_same_hub_matches_by_hub_id_across_addresses(self):
+        by_ip = ("424242", "192.168.1.50:8080")
+        by_name = ("424242", "harmony-hub.local:8080")
+        self.assertTrue(address.hubs_match(by_ip, by_name))
+
+    def test_different_hub_ids_are_different_hubs_even_at_the_same_address(self):
+        # A replacement hub reusing the old hub's IP must not be taken for it.
+        self.assertFalse(address.hubs_match(("1111", "192.168.1.50:8080"),
+                                            ("2222", "192.168.1.50:8080")))
+
+    def test_without_both_ids_the_fallback_decides(self):
+        self.assertTrue(address.hubs_match((None, "192.168.1.50:8080"),
+                                           ("424242", "192.168.1.50:8080")))
+        self.assertTrue(address.hubs_match((None, "192.168.1.50:8080"),
+                                           (None, "192.168.1.50:8080")))
+        self.assertFalse(address.hubs_match((None, "192.168.1.50:8080"),
+                                            (None, "192.168.1.51:8080")))
+        self.assertFalse(address.hubs_match((None, "192.168.1.50:8080"),
+                                            (None, "192.168.1.50:8081")))
+
+
 if __name__ == "__main__":
     unittest.main()
