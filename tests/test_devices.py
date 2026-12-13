@@ -166,6 +166,23 @@ class DeviceSetTests(unittest.TestCase):
         self.assertEqual(devices.build_device_set(WEBHOOK, [down], previous), first)
         self.assertEqual(devices.build_device_set(WEBHOOK, [down])["devices"], [], "nothing to keep yet")
 
+    def test_an_entity_with_no_state_keeps_its_friendly_name(self):
+        # Disabled, removed or not yet loaded: entities() can only offer the
+        # raw entity id, and the push must not rename the hub device to it.
+        first = devices.build_device_set(WEBHOOK, [tv()])
+        previous = {d["entity"]: d for d in first["devices"]}
+        no_state = Entity("media_player.living_room", "media_player.living_room", False)
+        self.assertEqual(devices.build_device_set(WEBHOOK, [no_state], previous), first)
+
+    def test_a_restored_unavailable_entity_keeps_its_friendly_name(self):
+        # A restored "unavailable" state carries no friendly name, so its
+        # name reads as the entity id; the hub device keeps the old name.
+        first = devices.build_device_set(WEBHOOK, [tv()])
+        previous = {d["entity"]: d for d in first["devices"]}
+        restored = Entity("media_player.living_room", "media_player.living_room",
+                          False, 0, {}, state="unavailable")
+        self.assertEqual(devices.build_device_set(WEBHOOK, [restored], previous), first)
+
     def test_a_player_switched_off_keeps_its_inputs(self):
         first = devices.build_device_set(WEBHOOK, [tv()])
         previous = {d["entity"]: d for d in first["devices"]}
@@ -369,6 +386,19 @@ class MergedSetTests(unittest.TestCase):
         second, _ = devices.build_merged_set(
             WEBHOOK, [group(members=[off])], {}, {}, previous)
         self.assertEqual(second, {"webhook": WEBHOOK, "devices": [first["devices"][0]]})
+
+    def test_a_group_whose_device_left_the_registry_keeps_its_name(self):
+        # With the HA device gone the group carries only its registry id as
+        # its name; the merged device keeps the name the hub already has.
+        first, _ = devices.build_merged_set(WEBHOOK, [group(members=[mp()])], {}, {}, {})
+        spec = first["devices"][0]
+        previous = {spec["key"]: spec, "media_player.living_room_tv": spec}
+        gone = Entity("media_player.living_room_tv", "media_player.living_room_tv",
+                      False, 0, {}, state="unavailable")
+        second, _ = devices.build_merged_set(
+            WEBHOOK, [group(name="dev1", members=[gone])], {}, {}, previous)
+        self.assertEqual(second["devices"][0]["name"], "Living Room TV")
+        self.assertEqual(second["devices"][0]["commands"], spec["commands"])
 
     def test_key_prefers_an_entity_the_hub_already_has(self):
         old_v1 = devices.build_device_set(WEBHOOK, [mp("media_player.living_room_tv")])

@@ -291,6 +291,65 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             grouped = runtime.groups()[0].entities[0]
             self.assertEqual(grouped.command_name, "Bass Boost")
 
+    def _runtime_for_entity_state(self, state_value, sent=None, hub_seed=None):
+        # A runtime whose one picked entity reads back as state_value (None
+        # for no state at all), with the given stored set / hub seed behind it.
+        reg = SimpleNamespace(entity_id=ENTITY, device_id="sonos", platform="template",
+                              name=None, original_name=None)
+        device = SimpleNamespace(name_by_user=None, name="Sonos",
+                                 manufacturer=None, model=None)
+        hass = SimpleNamespace(states=Mock(get=lambda eid: state_value))
+        entry = SimpleNamespace(
+            data={"ha_url": "http://ha", "webhook_id": "hook"},
+            options={"entities": [ENTITY],
+                     "devices": [{"device_id": "sonos", "entities": [ENTITY]}]},
+            entry_id="test", async_create_background_task=lambda *a, **k: None)
+        patches = [
+            patch("homeassistant.helpers.entity_registry.async_get",
+                  return_value=SimpleNamespace(async_get=lambda eid: reg)),
+            patch("homeassistant.helpers.device_registry.async_get",
+                  return_value=SimpleNamespace(async_get=lambda did: device)),
+            patch("homeassistant.helpers.entity_registry.async_entries_for_device",
+                  return_value=[reg]),
+            patch("custom_components.melodious.hub_client"),
+            patch("custom_components.melodious.Store"),
+        ]
+        for started in patches:
+            started.start()
+            self.addCleanup(started.stop)
+        runtime = MelodiousRuntime(hass, entry)
+        self.assertEqual(runtime.entities()[0].entity_id, ENTITY)
+        runtime.sent = sent
+        runtime._hub_seed = hub_seed
+        return runtime
+
+    def test_an_entity_with_no_state_keeps_its_last_known_name(self):
+        # Disabled, removed or not yet loaded: no state at push time. The
+        # name comes from the stored set, or from the hub's own devices.
+        stored = {"devices": [{"entity": ENTITY, "name": "Living Room TV", "commands": []}]}
+        on_hub = {"devices": [{"entity": ENTITY, "name": "Living Room TV", "commands": []}]}
+        for label, sent, seed in (("stored set", stored, None), ("hub seed", None, on_hub)):
+            with self.subTest(source=label):
+                runtime = self._runtime_for_entity_state(None, sent=sent, hub_seed=seed)
+                single = runtime.entities()[0]
+                self.assertFalse(single.available)
+                self.assertEqual(single.name, "Living Room TV")
+                self.assertEqual(runtime.groups()[0].entities[0].name, "Living Room TV")
+
+    def test_a_brand_new_entity_with_no_state_gets_the_entity_id(self):
+        runtime = self._runtime_for_entity_state(None)
+        self.assertEqual(runtime.entities()[0].name, ENTITY)
+
+    def test_a_restored_unavailable_entity_keeps_its_name(self):
+        # A restored "unavailable" state carries no friendly name, so its
+        # name reads as the entity id; the last known name wins instead.
+        restored = SimpleNamespace(state="unavailable", attributes={}, name=ENTITY)
+        stored = {"devices": [{"entity": ENTITY, "name": "Living Room TV", "commands": []}]}
+        runtime = self._runtime_for_entity_state(restored, sent=stored)
+        single = runtime.entities()[0]
+        self.assertFalse(single.available)
+        self.assertEqual(single.name, "Living Room TV")
+
     async def test_push_succeeds_with_hue_merged_device_and_single_script_after_recreate(self):
         # Issue #162 follow-up: after deleting/recreating the hub with an
         # existing merged Hue device (inch quotes in model, >32 entities,

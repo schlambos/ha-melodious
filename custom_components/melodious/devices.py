@@ -790,7 +790,15 @@ def build_device_set(
     used: set[str] = set()
     devices = []
     for entity in sorted(entities, key=lambda e: e.entity_id)[:MAX_DEVICES]:
-        base = clean_label(entity.name) or entity.entity_id
+        before = previous.get(entity.entity_id)
+        base = clean_label(entity.name)
+        previous_name = clean_label((before or {}).get("name"))
+        if previous_name and (not base or base == entity.entity_id):
+            # No state at push time (disabled, removed or not yet loaded)
+            # leaves only the raw entity id; keep the name the hub already
+            # has instead of renaming the device to its entity id.
+            base = previous_name
+        base = base or entity.entity_id
         name = base
         if name.lower() in taken:
             name = clean_label(f"{clean_label(base, MAX_NAME - 5)} (HA)")
@@ -798,7 +806,6 @@ def build_device_set(
         while name.lower() in used or name.lower() in taken:
             name = clean_label(f"{clean_label(base, MAX_NAME - 8)} {suffix}")
             suffix += 1
-        before = previous.get(entity.entity_id)
         spec = device_spec(entity, name) if entity.available else None
         if spec:
             spec = _merge(spec, before)
@@ -1227,17 +1234,9 @@ def build_merged_set(
     groups, suppressed = suppress_cast_twins(groups)
     devices = []
     for group in sorted(groups, key=lambda g: g.name.lower())[:MAX_DEVICES]:
-        base = clean_label(group.name) or keys.get(group.device_id, group.device_id)
-        name = base
-        if name.lower() in taken:
-            name = clean_label(f"{clean_label(base, MAX_NAME - 5)} (HA)")
-        suffix = 2
-        while name.lower() in used or name.lower() in taken:
-            name = clean_label(f"{clean_label(base, MAX_NAME - 8)} {suffix}")
-            suffix += 1
         key = keys.get(group.device_id)
+        before = (previous.get(key) if key else None) or _previous_for_group(group, previous)
         if not key:
-            before = _previous_for_group(group, previous)
             supported = [
                 e for e in group.entities
                 if e.domain in SUPPORTED_DOMAINS and _ENTITY_RE.match(e.entity_id)
@@ -1246,7 +1245,22 @@ def build_merged_set(
             key = before.get("key", before.get("entity")) if before else (
                 supported_key or (group.entities[0].entity_id if group.entities else group.device_id)
             )
-        before = previous.get(key) or _previous_for_group(group, previous)
+            before = previous.get(key) or before
+        base = clean_label(group.name)
+        previous_name = clean_label((before or {}).get("name"))
+        raw_names = {group.device_id, keys.get(group.device_id)}
+        if previous_name and (not base or base in raw_names):
+            # The device is gone from HA's registry, so the group carries
+            # only its UUID; keep the name the hub already has.
+            base = previous_name
+        base = base or keys.get(group.device_id, group.device_id)
+        name = base
+        if name.lower() in taken:
+            name = clean_label(f"{clean_label(base, MAX_NAME - 5)} (HA)")
+        suffix = 2
+        while name.lower() in used or name.lower() in taken:
+            name = clean_label(f"{clean_label(base, MAX_NAME - 8)} {suffix}")
+            suffix += 1
         named = DeviceGroup(group.device_id, name, group.manufacturer, group.model, group.entities)
         spec = merge_device(named, key, before, disabled.get(group.device_id), warnings,
                             power_entities.get(group.device_id) if power_entities else None)
