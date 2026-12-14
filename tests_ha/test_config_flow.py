@@ -216,5 +216,131 @@ class FreshInstallFlowTests(unittest.IsolatedAsyncioTestCase):
             tmpdir.cleanup()
 
 
+OLD_HOST = "192.168.1.50"
+NEW_HOST = "192.168.1.60"
+
+
+def make_reconfigure_flow(current_hub_id="424242", new_hub_id="424242",
+                          new_commit_side_effect=None):
+    entry = SimpleNamespace(
+        entry_id="entry1",
+        title=f"Melodious hub {OLD_HOST}",
+        data={
+            "host": OLD_HOST, "port": 8080, "username": "", "password": "",
+            "ha_url": "http://192.168.1.10:8123", "webhook_id": "hook-entry1",
+        },
+        options={"entities": ["light.lamp"]},
+        unique_id=OLD_HOST,
+        runtime_data=SimpleNamespace(hub_id=current_hub_id),
+    )
+    flow = MelodiousConfigFlow()
+    flow.hass = SimpleNamespace(config_entries=SimpleNamespace(
+        async_entries=lambda domain=None, **kw: [entry]))
+    flow.flow_id = "reconfigure-flow"
+    flow.handler = DOMAIN
+    flow.context = {"source": "reconfigure"}
+    flow._get_reconfigure_entry = Mock(return_value=entry)
+    flow.async_update_reload_and_abort = Mock(
+        side_effect=lambda e, **kw: {
+            "type": FlowResultType.ABORT, "reason": "reconfigure_successful", **kw})
+    flow.async_abort = Mock(
+        side_effect=lambda reason=None, **kw: {
+            "type": FlowResultType.ABORT, "reason": reason})
+    clients = {
+        OLD_HOST: SimpleNamespace(
+            hub_id=AsyncMock(return_value=current_hub_id),
+            commit=AsyncMock(return_value={})),
+        NEW_HOST: SimpleNamespace(
+            hub_id=AsyncMock(return_value=new_hub_id),
+            commit=AsyncMock(return_value={}, side_effect=new_commit_side_effect)),
+    }
+    return flow, entry, clients
+
+
+class ReconfigureFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def _run(self, flow, clients, user_input):
+        with patch("custom_components.melodious.config_flow.hub_client",
+                   side_effect=lambda hass, data: clients[data["host"]]) as hub_cls:
+            result = await flow.async_step_reconfigure(user_input)
+        return result, hub_cls
+
+    async def test_first_render_shows_the_current_address(self):
+        flow, _entry, clients = make_reconfigure_flow()
+        result, hub_cls = await self._run(flow, clients, None)
+        self.assertEqual(result["type"], FlowResultType.FORM)
+        self.assertEqual(result["step_id"], "reconfigure")
+        hub_cls.assert_not_called()
+
+    async def test_new_address_of_the_same_hub_updates_only_host_and_port(self):
+        flow, entry, clients = make_reconfigure_flow()
+        result, _hub_cls = await self._run(
+            flow, clients, {"host": f"http://{NEW_HOST}:8080/", "port": 8080})
+        self.assertEqual(result["type"], FlowResultType.ABORT)
+        self.assertEqual(result["reason"], "reconfigure_successful")
+        flow.async_update_reload_and_abort.assert_called_once()
+        args, kwargs = flow.async_update_reload_and_abort.call_args
+        self.assertIs(args[0], entry)
+        self.assertEqual(kwargs["data_updates"], {"host": NEW_HOST, "port": 8080})
+        self.assertEqual(kwargs["title"], f"Melodious hub {NEW_HOST}")
+        # The dry run proves the new address answers; nothing else changes.
+        clients[NEW_HOST].commit.assert_awaited_once()
+        self.assertEqual(clients[NEW_HOST].commit.await_args.kwargs, {"dry_run": True})
+        clients[OLD_HOST].commit.assert_not_awaited()
+        self.assertEqual(entry.data["host"], OLD_HOST)
+        self.assertEqual(entry.options, {"entities": ["light.lamp"]})
+
+    async def test_a_different_hub_at_the_new_address_is_refused(self):
+        flow, _entry, clients = make_reconfigure_flow(new_hub_id="999999")
+        result, _hub_cls = await self._run(
+            flow, clients, {"host": NEW_HOST, "port": 8080})
+        self.assertEqual(result["type"], FlowResultType.FORM)
+        self.assertEqual(result["errors"], {"base": "different_hub"})
+        flow.async_update_reload_and_abort.assert_not_called()
+
+    async def test_an_unreachable_new_address_changes_nothing(self):
+        flow, entry, clients = make_reconfigure_flow(
+            new_commit_side_effect=HubError("no route"))
+        result, _hub_cls = await self._run(
+            flow, clients, {"host": NEW_HOST, "port": 8080})
+        self.assertEqual(result["type"], FlowResultType.FORM)
+        self.assertEqual(result["errors"], {"base": "cannot_connect"})
+        flow.async_update_reload_and_abort.assert_not_called()
+        self.assertEqual(entry.data["host"], OLD_HOST)
+
+    async def test_a_moved_hub_whose_old_address_is_silent_still_reconfigures(self):
+        # The old address no longer answers, so it has no Hub ID to compare;
+        # the new address answering at all is what can be checked.
+        flow, _entry, clients = make_reconfigure_flow(current_hub_id=None)
+        result, _hub_cls = await self._run(
+            flow, clients, {"host": NEW_HOST, "port": 8080})
+        self.assertEqual(result["reason"], "reconfigure_successful")
+
+    async def test_an_invalid_address_is_a_field_error_without_connecting(self):
+        flow, _entry, clients = make_reconfigure_flow()
+        result, hub_cls = await self._run(
+            flow, clients, {"host": "not a host", "port": 8080})
+        self.assertEqual(result["type"], FlowResultType.FORM)
+        self.assertEqual(result["errors"], {"host": "invalid_host"})
+        hub_cls.assert_not_called()
+        flow.async_update_reload_and_abort.assert_not_called()
+
+    def test_repair_text_tells_the_user_to_reconfigure(self):
+        for rel in ("custom_components/melodious/strings.json",
+                    "custom_components/melodious/translations/en.json"):
+            data = json.loads((ROOT / rel).read_text())
+            desc = data["issues"]["duplicate_hub"]["description"]
+            self.assertIn("Remove one", desc)
+            self.assertIn("Reconfigure", desc)
+            self.assertNotIn("!", desc)
+
+    def test_reconfigure_strings_exist(self):
+        for rel in ("custom_components/melodious/strings.json",
+                    "custom_components/melodious/translations/en.json"):
+            data = json.loads((ROOT / rel).read_text())
+            step = data["config"]["step"]["reconfigure"]
+            self.assertEqual(set(step["data"]), {"host", "port"})
+            self.assertIn("different hub", data["config"]["error"]["different_hub"])
+
+
 if __name__ == "__main__":
     unittest.main()

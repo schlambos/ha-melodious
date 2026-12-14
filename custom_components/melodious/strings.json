@@ -11,12 +11,21 @@
           "password": "Hub password",
           "ha_url": "Home Assistant URL for the hub (http://\u2026)"
         }
+      },
+      "reconfigure": {
+        "title": "Melodious hub",
+        "description": "Give the hub its new address, for example when it moved from Wi-Fi to Ethernet or got a new IP address. The entry keeps its devices and settings, and Home Assistant reloads it at the new address.",
+        "data": {
+          "host": "Hub address",
+          "port": "Hub web port"
+        }
       }
     },
     "error": {
       "cannot_connect": "Could not use the hub: {error}",
       "http_only": "Use a plain http:// address; the hub can't check https certificates.",
-      "invalid_host": "Enter the hub's IP address or hostname, like 192.168.1.50."
+      "invalid_host": "Enter the hub's IP address or hostname, like 192.168.1.50.",
+      "different_hub": "That address answers as a different hub. Check the address, or set up that hub as its own entry."
     },
     "abort": {
       "already_configured": "This hub is already set up."
@@ -69,7 +78,7 @@
   "issues": {
     "duplicate_hub": {
       "title": "Two Melodious entries for the same hub",
-      "description": "The entries {active} and {passive} both point at the same Melodious hub. Only the older entry ({active}) sends devices and state to the hub; {passive} stays passive so the two cannot overwrite each other's devices. Remove one of the two entries in Settings > Devices & services. Nothing was merged or changed for you."
+      "description": "The entries {active} and {passive} both point at the same Melodious hub. Only the older entry ({active}) sends devices and state to the hub; {passive} stays passive so the two cannot overwrite each other's devices. Remove one of the two entries in Settings > Devices & services. If the hub moved to a new address, choose Reconfigure on the entry you keep and give it the new address. Nothing was merged or changed for you."
     }
   }
 }

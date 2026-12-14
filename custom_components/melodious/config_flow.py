@@ -34,6 +34,22 @@ from .mirror import mirror_picker_options
 _LOGGER = logging.getLogger(__name__)
 
 
+class _EmptyableSelectSelector(selector.SelectSelector):
+    """A single select that may be left empty.
+
+    Home Assistant validates a submitted form against its schema before
+    the step runs, and the stock select selector rejects anything outside
+    its options, including the empty value an optional field needs. An
+    empty submission (cleared, or None) validates to None here; any other
+    value must still be one of the options.
+    """
+
+    def __call__(self, data: Any) -> Any:
+        if data is None or data == "":
+            return None
+        return super().__call__(data)
+
+
 class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 2
 
@@ -119,8 +135,89 @@ class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="user", data_schema=schema, errors=errors, description_placeholders=placeholders
         )
 
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change the hub address on an existing entry (ha#49).
+
+        The entry, its devices and its settings are kept: only host and
+        port in the entry data change, and the entry is reloaded at the
+        new address. The unique_id deliberately stays as it is, because
+        device and entity registry identities are anchored to it.
+        """
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        placeholders = {"error": ""}
+        data: dict[str, Any] | None = None
+        if user_input is not None:
+            data = {**entry.data}
+            try:
+                host, parsed_port = normalize_hub_address(user_input.get(CONF_HOST))
+            except ValueError:
+                errors[CONF_HOST] = "invalid_host"
+            else:
+                data[CONF_HOST] = host
+                if parsed_port is not None:
+                    data[CONF_PORT] = parsed_port
+                elif user_input.get(CONF_PORT) is not None:
+                    data[CONF_PORT] = user_input[CONF_PORT]
+            if not errors:
+                # Same first contact as setup: a dry run proves the new
+                # address answers, and saves nothing on the hub.
+                try:
+                    client = hub_client(self.hass, data)
+                    await client.commit({"devices": []}, dry_run=True)
+                except HubRefused:
+                    pass  # It answered; an activity just uses a device already there.
+                except HubError as err:
+                    errors["base"] = "cannot_connect"
+                    placeholders["error"] = str(err)
+                except Exception as err:
+                    _LOGGER.exception("Unexpected error talking to the hub")
+                    errors["base"] = "cannot_connect"
+                    placeholders["error"] = str(err) or err.__class__.__name__
+            if not errors:
+                new_hub_id = await fetch_hub_id(client)
+                current_hub_id = normalize_hub_id(
+                    getattr(getattr(entry, "runtime_data", None), "hub_id", None))
+                if current_hub_id is None:
+                    try:
+                        old_client = hub_client(self.hass, entry.data)
+                    except Exception:
+                        old_client = None
+                    current_hub_id = await fetch_hub_id(old_client)
+                if (new_hub_id is not None and current_hub_id is not None
+                        and new_hub_id != current_hub_id):
+                    # The new address answers, but as another hub: pointing
+                    # this entry at it would hand its devices to the wrong hub.
+                    errors["base"] = "different_hub"
+                elif await self._async_hub_already_configured(
+                        data, new_hub_id,
+                        exclude_entry_id=getattr(entry, "entry_id", None)):
+                    return self.async_abort(reason="already_configured")
+            if not errors:
+                updates: dict[str, Any] = {
+                    "data_updates": {CONF_HOST: data[CONF_HOST], CONF_PORT: data[CONF_PORT]},
+                }
+                if entry.title == f"Melodious hub {entry.data.get(CONF_HOST)}":
+                    updates["title"] = f"Melodious hub {data[CONF_HOST]}"
+                return self.async_update_reload_and_abort(entry, **updates)
+
+        defaults = {**entry.data, **(user_input or {})}
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, "")): str,
+                vol.Required(CONF_PORT, default=defaults.get(CONF_PORT, DEFAULT_PORT)): int,
+            }
+        )
+        return self.async_show_form(
+            step_id="reconfigure", data_schema=schema, errors=errors,
+            description_placeholders=placeholders
+        )
+
     async def _async_hub_already_configured(
-        self, data: dict[str, Any], entered_hub_id: str | None
+        self, data: dict[str, Any], entered_hub_id: str | None,
+        exclude_entry_id: str | None = None
     ) -> bool:
         """Whether an existing entry already serves the hub being added.
 
@@ -143,6 +240,9 @@ class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
             hub_host_port(data.get(CONF_HOST), data.get(CONF_PORT), DEFAULT_PORT),
         )
         for other in entries:
+            if exclude_entry_id is not None \
+                    and getattr(other, "entry_id", None) == exclude_entry_id:
+                continue
             other_id = normalize_hub_id(
                 getattr(getattr(other, "runtime_data", None), "hub_id", None))
             # With no Hub ID from the entered hub the fallback decides
@@ -403,14 +503,22 @@ class MelodiousOptionsFlow(OptionsFlow):
             reg_ids = [e.entity_id for e in group.entities]
             schema_dict[vol.Optional(
                 f"entities_{device_id}",
-                default=prev.get("entities") or reg_ids,
+                default=[e for e in (prev.get("entities") or []) if e in reg_ids]
+                        or reg_ids,
             )] = selector.SelectSelector(selector.SelectSelectorConfig(
-                options=reg_ids, multiple=True))
+                options=reg_ids, multiple=True,
+                mode=selector.SelectSelectorMode.DROPDOWN))
+            # Power can be left empty (the automatic choice), and a stored
+            # entity that is no longer on the device must not be offered
+            # back as the default: the selector rejects any value outside
+            # its options, which would stop the form from opening at all.
+            stored_power = prev.get("power_entity")
             schema_dict[vol.Optional(
                 f"power_{device_id}",
-                default=prev.get("power_entity"),
-            )] = selector.SelectSelector(selector.SelectSelectorConfig(
-                options=reg_ids, multiple=False))
+                default=stored_power if stored_power in reg_ids else None,
+            )] = _EmptyableSelectSelector(selector.SelectSelectorConfig(
+                options=reg_ids, multiple=False,
+                mode=selector.SelectSelectorMode.DROPDOWN))
             preview = merge_device(group, key=reg_ids[0] if reg_ids else device_id,
                                    warnings=warnings)
             command_names = [c["name"] for c in (preview["commands"] if preview else [])]
@@ -419,7 +527,8 @@ class MelodiousOptionsFlow(OptionsFlow):
                 default=[c for c in (prev.get("disabled_commands") or [])
                          if c in command_names],
             )] = selector.SelectSelector(selector.SelectSelectorConfig(
-                options=command_names, multiple=True))
+                options=command_names, multiple=True,
+                mode=selector.SelectSelectorMode.DROPDOWN))
         schema_dict[vol.Optional(
             "edit_mirror_devices",
             default=(user_input or {}).get("edit_mirror_devices", False),
