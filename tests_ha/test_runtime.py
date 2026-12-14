@@ -819,3 +819,83 @@ class OptionsTests(unittest.IsolatedAsyncioTestCase):
             result = await flow.async_step_review({"entities_dev1": [ENTITY], "disabled_dev1": [],
                                                    "power_dev1": ENTITY})
         self.assertEqual(result["data"]["devices"][0]["power_entity"], ENTITY)
+
+    async def test_review_step_saves_no_power_entity_when_left_empty(self):
+        # Home Assistant validates the submission against the shown form's
+        # schema before the step runs; an empty power choice must survive
+        # that validation and land as "no explicit power entity".
+        flow = MelodiousOptionsFlow()
+        flow._picked_devices = ["dev1"]
+        flow._picked_entities = ["light.lamp"]
+        flow.hass = SimpleNamespace(states=Mock(get=lambda _: SimpleNamespace(
+            name="TV", state="on", attributes={"supported_features": 128})))
+        device = SimpleNamespace(name_by_user="TV", name="TV", manufacturer=None, model=None)
+        entry = SimpleNamespace(entity_id=ENTITY, platform="webostv")
+        with patch.object(MelodiousOptionsFlow, "config_entry", new_callable=lambda: property(
+            lambda _: SimpleNamespace(options={}, runtime_data=None))), \
+                patch("homeassistant.helpers.device_registry.async_get", return_value=SimpleNamespace(
+                    async_get=lambda _: device)), \
+                patch("homeassistant.helpers.entity_registry.async_get", return_value=Mock()), \
+                patch("homeassistant.helpers.entity_registry.async_entries_for_device", return_value=[entry]), \
+                patch.object(flow, "async_create_entry", side_effect=lambda **kw: kw):
+            form = await flow.async_step_review()
+            schema = form["data_schema"]
+            for submitted in ("", None):
+                validated = schema({"entities_dev1": [ENTITY], "disabled_dev1": [],
+                                    "power_dev1": submitted})
+                self.assertIsNone(validated["power_dev1"])
+            validated = schema({"entities_dev1": [ENTITY], "disabled_dev1": []})
+            self.assertIsNone(validated["power_dev1"])
+            result = await flow.async_step_review(validated)
+        self.assertIsNone(result["data"]["devices"][0]["power_entity"])
+
+    async def test_review_form_drops_a_stale_stored_power_entity(self):
+        # A stored power entity that is no longer on the device must not be
+        # offered back as the default, or the form cannot open at all.
+        flow = MelodiousOptionsFlow()
+        flow._picked_devices = ["dev1"]
+        flow._picked_entities = []
+        flow.hass = SimpleNamespace(states=Mock(get=lambda _: SimpleNamespace(
+            name="TV", state="on", attributes={"supported_features": 128})))
+        device = SimpleNamespace(name_by_user="TV", name="TV", manufacturer=None, model=None)
+        entry = SimpleNamespace(entity_id=ENTITY, platform="webostv")
+        saved_options = {"devices": [{
+            "device_id": "dev1", "entities": [ENTITY],
+            "disabled_commands": [], "power_entity": "light.gone"}]}
+        with patch.object(MelodiousOptionsFlow, "config_entry", new_callable=lambda: property(
+            lambda _: SimpleNamespace(options=saved_options, runtime_data=None))), \
+                patch("homeassistant.helpers.device_registry.async_get", return_value=SimpleNamespace(
+                    async_get=lambda _: device)), \
+                patch("homeassistant.helpers.entity_registry.async_get", return_value=Mock()), \
+                patch("homeassistant.helpers.entity_registry.async_entries_for_device", return_value=[entry]):
+            form = await flow.async_step_review()
+        markers = {marker.schema: marker for marker in form["data_schema"].schema}
+        self.assertIsNone(markers["power_dev1"].default())
+        validated = form["data_schema"]({"power_dev1": ""})
+        self.assertIsNone(validated["power_dev1"])
+
+    async def test_review_selectors_use_dropdown_mode(self):
+        from homeassistant.helpers import selector as ha_selector
+
+        flow = MelodiousOptionsFlow()
+        flow._picked_devices = ["dev1"]
+        flow._picked_entities = []
+        flow.hass = SimpleNamespace(states=Mock(get=lambda _: SimpleNamespace(
+            name="TV", state="on", attributes={"supported_features": 128})))
+        device = SimpleNamespace(name_by_user="TV", name="TV", manufacturer=None, model=None)
+        entry = SimpleNamespace(entity_id=ENTITY, platform="webostv")
+        with patch.object(MelodiousOptionsFlow, "config_entry", new_callable=lambda: property(
+            lambda _: SimpleNamespace(options={}, runtime_data=None))), \
+                patch("homeassistant.helpers.device_registry.async_get", return_value=SimpleNamespace(
+                    async_get=lambda _: device)), \
+                patch("homeassistant.helpers.entity_registry.async_get", return_value=Mock()), \
+                patch("homeassistant.helpers.entity_registry.async_entries_for_device", return_value=[entry]):
+            form = await flow.async_step_review()
+        fields = {marker.schema: field
+                  for marker, field in form["data_schema"].schema.items()}
+        for name in ("entities_dev1", "power_dev1", "disabled_dev1"):
+            self.assertEqual(fields[name].config["mode"],
+                             ha_selector.SelectSelectorMode.DROPDOWN)
+        # An in-options power choice still validates as itself.
+        validated = form["data_schema"]({"power_dev1": ENTITY})
+        self.assertEqual(validated["power_dev1"], ENTITY)
