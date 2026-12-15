@@ -16,8 +16,16 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import AbortFlow, FlowResultType
 from homeassistant.helpers import frame
 
+from custom_components.melodious import MelodiousRuntime
 from custom_components.melodious.config_flow import MelodiousConfigFlow
-from custom_components.melodious.const import CONF_ENTITIES, CONF_WEBHOOK_ID, DEFAULT_PORT, DOMAIN
+from custom_components.melodious.const import (
+    CONF_ENTITIES,
+    CONF_HA_URL,
+    CONF_WEBHOOK_ID,
+    DEFAULT_PORT,
+    DOMAIN,
+)
+from custom_components.melodious.devices import Entity, build_device_set
 from custom_components.melodious.hub import HubError, HubRefused
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -218,6 +226,8 @@ class FreshInstallFlowTests(unittest.IsolatedAsyncioTestCase):
 
 OLD_HOST = "192.168.1.50"
 NEW_HOST = "192.168.1.60"
+OLD_HA_URL = "http://192.168.1.10:8123"
+NEW_HA_URL = "http://192.168.1.20:8123"
 
 
 def make_reconfigure_flow(current_hub_id="424242", new_hub_id="424242",
@@ -227,7 +237,7 @@ def make_reconfigure_flow(current_hub_id="424242", new_hub_id="424242",
         title=f"Melodious hub {OLD_HOST}",
         data={
             "host": OLD_HOST, "port": 8080, "username": "", "password": "",
-            "ha_url": "http://192.168.1.10:8123", "webhook_id": "hook-entry1",
+            "ha_url": OLD_HA_URL, "webhook_id": "hook-entry1",
         },
         options={"entities": ["light.lamp"]},
         unique_id=OLD_HOST,
@@ -271,16 +281,27 @@ class ReconfigureFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["step_id"], "reconfigure")
         hub_cls.assert_not_called()
 
+    async def test_first_render_prefills_the_current_home_assistant_url(self):
+        flow, _entry, clients = make_reconfigure_flow()
+        result, hub_cls = await self._run(flow, clients, None)
+        defaults = result["data_schema"]({})
+        self.assertEqual(defaults[CONF_HOST], OLD_HOST)
+        self.assertEqual(defaults[CONF_HA_URL], OLD_HA_URL)
+        hub_cls.assert_not_called()
+
     async def test_new_address_of_the_same_hub_updates_only_host_and_port(self):
         flow, entry, clients = make_reconfigure_flow()
         result, _hub_cls = await self._run(
-            flow, clients, {"host": f"http://{NEW_HOST}:8080/", "port": 8080})
+            flow, clients,
+            {"host": f"http://{NEW_HOST}:8080/", "port": 8080, "ha_url": OLD_HA_URL})
         self.assertEqual(result["type"], FlowResultType.ABORT)
         self.assertEqual(result["reason"], "reconfigure_successful")
         flow.async_update_reload_and_abort.assert_called_once()
         args, kwargs = flow.async_update_reload_and_abort.call_args
         self.assertIs(args[0], entry)
-        self.assertEqual(kwargs["data_updates"], {"host": NEW_HOST, "port": 8080})
+        self.assertEqual(
+            kwargs["data_updates"],
+            {"host": NEW_HOST, "port": 8080, "ha_url": OLD_HA_URL})
         self.assertEqual(kwargs["title"], f"Melodious hub {NEW_HOST}")
         # The dry run proves the new address answers; nothing else changes.
         clients[NEW_HOST].commit.assert_awaited_once()
@@ -292,7 +313,7 @@ class ReconfigureFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_different_hub_at_the_new_address_is_refused(self):
         flow, _entry, clients = make_reconfigure_flow(new_hub_id="999999")
         result, _hub_cls = await self._run(
-            flow, clients, {"host": NEW_HOST, "port": 8080})
+            flow, clients, {"host": NEW_HOST, "port": 8080, "ha_url": OLD_HA_URL})
         self.assertEqual(result["type"], FlowResultType.FORM)
         self.assertEqual(result["errors"], {"base": "different_hub"})
         flow.async_update_reload_and_abort.assert_not_called()
@@ -301,7 +322,7 @@ class ReconfigureFlowTests(unittest.IsolatedAsyncioTestCase):
         flow, entry, clients = make_reconfigure_flow(
             new_commit_side_effect=HubError("no route"))
         result, _hub_cls = await self._run(
-            flow, clients, {"host": NEW_HOST, "port": 8080})
+            flow, clients, {"host": NEW_HOST, "port": 8080, "ha_url": OLD_HA_URL})
         self.assertEqual(result["type"], FlowResultType.FORM)
         self.assertEqual(result["errors"], {"base": "cannot_connect"})
         flow.async_update_reload_and_abort.assert_not_called()
@@ -312,17 +333,103 @@ class ReconfigureFlowTests(unittest.IsolatedAsyncioTestCase):
         # the new address answering at all is what can be checked.
         flow, _entry, clients = make_reconfigure_flow(current_hub_id=None)
         result, _hub_cls = await self._run(
-            flow, clients, {"host": NEW_HOST, "port": 8080})
+            flow, clients, {"host": NEW_HOST, "port": 8080, "ha_url": OLD_HA_URL})
         self.assertEqual(result["reason"], "reconfigure_successful")
 
     async def test_an_invalid_address_is_a_field_error_without_connecting(self):
         flow, _entry, clients = make_reconfigure_flow()
         result, hub_cls = await self._run(
-            flow, clients, {"host": "not a host", "port": 8080})
+            flow, clients, {"host": "not a host", "port": 8080, "ha_url": OLD_HA_URL})
         self.assertEqual(result["type"], FlowResultType.FORM)
         self.assertEqual(result["errors"], {"host": "invalid_host"})
         hub_cls.assert_not_called()
         flow.async_update_reload_and_abort.assert_not_called()
+
+    async def test_changing_only_the_home_assistant_url_keeps_the_hub_address(self):
+        flow, entry, clients = make_reconfigure_flow()
+        result, _hub_cls = await self._run(
+            flow, clients,
+            {"host": OLD_HOST, "port": 8080, "ha_url": f"  {NEW_HA_URL}/  "})
+        self.assertEqual(result["type"], FlowResultType.ABORT)
+        self.assertEqual(result["reason"], "reconfigure_successful")
+        flow.async_update_reload_and_abort.assert_called_once()
+        args, kwargs = flow.async_update_reload_and_abort.call_args
+        self.assertIs(args[0], entry)
+        # Normalised as at setup: trimmed, trailing slash gone.
+        self.assertEqual(
+            kwargs["data_updates"],
+            {"host": OLD_HOST, "port": 8080, "ha_url": NEW_HA_URL})
+        self.assertEqual(kwargs.get("title", entry.title), f"Melodious hub {OLD_HOST}")
+        clients[OLD_HOST].commit.assert_awaited_once()
+        self.assertEqual(clients[OLD_HOST].commit.await_args.kwargs, {"dry_run": True})
+        self.assertEqual(entry.data["ha_url"], OLD_HA_URL)
+        self.assertEqual(entry.options, {"entities": ["light.lamp"]})
+
+    async def test_changing_both_addresses_updates_both(self):
+        flow, _entry, clients = make_reconfigure_flow()
+        result, _hub_cls = await self._run(
+            flow, clients, {"host": NEW_HOST, "port": 8080, "ha_url": NEW_HA_URL})
+        self.assertEqual(result["type"], FlowResultType.ABORT)
+        self.assertEqual(result["reason"], "reconfigure_successful")
+        _args, kwargs = flow.async_update_reload_and_abort.call_args
+        self.assertEqual(
+            kwargs["data_updates"],
+            {"host": NEW_HOST, "port": 8080, "ha_url": NEW_HA_URL})
+        self.assertEqual(kwargs["title"], f"Melodious hub {NEW_HOST}")
+        clients[NEW_HOST].commit.assert_awaited_once()
+        self.assertEqual(clients[NEW_HOST].commit.await_args.kwargs, {"dry_run": True})
+
+    async def test_a_non_http_home_assistant_url_is_refused_without_connecting(self):
+        for bad_url in ("https://192.168.1.20:8123", "", "192.168.1.20:8123"):
+            with self.subTest(bad_url=bad_url):
+                flow, entry, clients = make_reconfigure_flow()
+                result, hub_cls = await self._run(
+                    flow, clients,
+                    {"host": OLD_HOST, "port": 8080, "ha_url": bad_url})
+                self.assertEqual(result["type"], FlowResultType.FORM)
+                self.assertEqual(result["errors"], {CONF_HA_URL: "http_only"})
+                hub_cls.assert_not_called()
+                flow.async_update_reload_and_abort.assert_not_called()
+                self.assertEqual(entry.data["ha_url"], OLD_HA_URL)
+
+    async def test_the_reloaded_entry_pushes_the_new_webhook_to_the_hub(self):
+        # After a successful reconfigure Home Assistant applies the data
+        # updates and reloads the entry; the startup force-push then sends
+        # the device set built from the new Home Assistant URL.
+        flow, entry, clients = make_reconfigure_flow()
+        result, _hub_cls = await self._run(
+            flow, clients, {"host": OLD_HOST, "port": 8080, "ha_url": NEW_HA_URL})
+        self.assertEqual(result["reason"], "reconfigure_successful")
+        entry.data = {**entry.data, **result["data_updates"]}
+        lamp = Entity("light.lamp", "Lamp", state="on")
+        old_webhook = f"{OLD_HA_URL}/api/webhook/hook-entry1"
+        pushed = build_device_set(old_webhook, [lamp])
+        client = SimpleNamespace(
+            device_names=AsyncMock(return_value=set()),
+            ha_devices=AsyncMock(return_value=[]),
+            features=AsyncMock(return_value={"ha-devices-v2"}),
+            commit=AsyncMock(return_value={}),
+        )
+        hass = SimpleNamespace(
+            states=Mock(),
+            services=SimpleNamespace(async_call=AsyncMock()),
+            bus=Mock(),
+        )
+        with patch("custom_components.melodious.hub_client", return_value=client), \
+                patch("custom_components.melodious.Store"):
+            runtime = MelodiousRuntime(hass, entry)
+        runtime.client = client
+        runtime.sent = pushed
+        runtime.store.async_save = AsyncMock()
+        runtime.entities = lambda: [lamp]
+        runtime.groups = list
+        runtime.schedule_state_push = lambda immediate=False: None
+        with patch("custom_components.melodious.persistent_notification"):
+            await runtime.async_push(force=True)
+        client.commit.assert_awaited_once()
+        payload = client.commit.await_args.args[0]
+        self.assertEqual(payload["webhook"], f"{NEW_HA_URL}/api/webhook/hook-entry1")
+        self.assertEqual(payload["devices"], pushed["devices"])
 
     def test_repair_text_tells_the_user_to_reconfigure(self):
         for rel in ("custom_components/melodious/strings.json",
@@ -338,7 +445,7 @@ class ReconfigureFlowTests(unittest.IsolatedAsyncioTestCase):
                     "custom_components/melodious/translations/en.json"):
             data = json.loads((ROOT / rel).read_text())
             step = data["config"]["step"]["reconfigure"]
-            self.assertEqual(set(step["data"]), {"host", "port"})
+            self.assertEqual(set(step["data"]), {"host", "port", "ha_url"})
             self.assertIn("different hub", data["config"]["error"]["different_hub"])
 
 

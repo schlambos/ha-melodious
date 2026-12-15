@@ -138,12 +138,14 @@ class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Change the hub address on an existing entry (ha#49).
+        """Change the hub address and the Home Assistant URL (ha#49, #604).
 
-        The entry, its devices and its settings are kept: only host and
-        port in the entry data change, and the entry is reloaded at the
-        new address. The unique_id deliberately stays as it is, because
-        device and entity registry identities are anchored to it.
+        The entry, its devices and its settings are kept: only host, port
+        and ha_url in the entry data change, and the entry is reloaded.
+        The reload's startup push sends the device set built from the new
+        ha_url, so the hub gets the new webhook address. The unique_id
+        deliberately stays as it is, because device and entity registry
+        identities are anchored to it.
         """
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
@@ -151,6 +153,7 @@ class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
         data: dict[str, Any] | None = None
         if user_input is not None:
             data = {**entry.data}
+            data[CONF_HA_URL] = str(user_input.get(CONF_HA_URL) or "").strip().rstrip("/")
             try:
                 host, parsed_port = normalize_hub_address(user_input.get(CONF_HOST))
             except ValueError:
@@ -161,6 +164,9 @@ class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
                     data[CONF_PORT] = parsed_port
                 elif user_input.get(CONF_PORT) is not None:
                     data[CONF_PORT] = user_input[CONF_PORT]
+            # The hub can't verify Let's Encrypt certificates (as at setup).
+            if not data[CONF_HA_URL].startswith("http://"):
+                errors[CONF_HA_URL] = "http_only"
             if not errors:
                 # Same first contact as setup: a dry run proves the new
                 # address answers, and saves nothing on the hub.
@@ -197,7 +203,11 @@ class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
                     return self.async_abort(reason="already_configured")
             if not errors:
                 updates: dict[str, Any] = {
-                    "data_updates": {CONF_HOST: data[CONF_HOST], CONF_PORT: data[CONF_PORT]},
+                    "data_updates": {
+                        CONF_HOST: data[CONF_HOST],
+                        CONF_PORT: data[CONF_PORT],
+                        CONF_HA_URL: data[CONF_HA_URL],
+                    },
                 }
                 if entry.title == f"Melodious hub {entry.data.get(CONF_HOST)}":
                     updates["title"] = f"Melodious hub {data[CONF_HOST]}"
@@ -208,6 +218,7 @@ class MelodiousConfigFlow(ConfigFlow, domain=DOMAIN):
             {
                 vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, "")): str,
                 vol.Required(CONF_PORT, default=defaults.get(CONF_PORT, DEFAULT_PORT)): int,
+                vol.Required(CONF_HA_URL, default=defaults.get(CONF_HA_URL, "")): str,
             }
         )
         return self.async_show_form(

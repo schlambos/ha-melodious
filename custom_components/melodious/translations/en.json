@@ -14,10 +14,11 @@
       },
       "reconfigure": {
         "title": "Melodious hub",
-        "description": "Give the hub its new address, for example when it moved from Wi-Fi to Ethernet or got a new IP address. The entry keeps its devices and settings, and Home Assistant reloads it at the new address.",
+        "description": "Give the hub its new address if it moved, and the Home Assistant URL the hub calls back on if that moved or was wrong at setup. The hub address is the address Home Assistant uses to reach the hub; the Home Assistant URL is the plain http:// address the hub uses to reach Home Assistant. The entry keeps its devices and settings, and Home Assistant reloads it at the new addresses. After the reload the hub is given the new Home Assistant URL.",
         "data": {
           "host": "Hub address",
-          "port": "Hub web port"
+          "port": "Hub web port",
+          "ha_url": "Home Assistant URL for the hub (http://…)"
         }
       }
     },

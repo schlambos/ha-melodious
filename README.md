@@ -23,6 +23,15 @@ It also works the other way round: the hub appears in Home Assistant as a `remot
    - the Home Assistant URL for the hub, for example `http://192.0.2.5:8123`.
 4. Open the integration's **Configure** and pick whole devices and/or single entities. The **Review merged devices** step shows each merged device's entities and commands; untick anything you don't want on the hub. It also has the *Link LG HDMI ports to hub devices* checkbox (display only; see [LG theater state and links](#lg-theater-state-and-links)).
 
+## Changing the hub or Home Assistant address
+
+If the hub moves (new IP address, Wi-Fi to Ethernet), or Home Assistant moves, or the Home Assistant URL was wrong at setup, fix it in place instead of deleting the integration and adding it again: **Settings → Devices & services → Melodious → ⋮ → Reconfigure**.
+
+- **Hub address / Hub web port:** where Home Assistant reaches the hub.
+- **Home Assistant URL for the hub:** the plain `http://` address the hub calls back on to run Home Assistant commands. The same rule as at setup applies: an `https://` address is refused, because the hub can't verify https certificates.
+
+Both fields are prefilled with the current values, so leave unchanged whichever address did not move. The entry keeps its devices and settings. Before saving, the hub's new address is contacted with a dry run and an address that answers as a different hub is refused; there is no check before saving that the hub can reach the new Home Assistant URL. After the reload, Home Assistant sends the hub its device list with a webhook address built from the new Home Assistant URL, so the hub calls the new address from then on (if nothing is picked yet there is no device list to send, and the new URL is used when you pick devices in **Configure**).
+
 ## Merged devices
 
 A whole Home Assistant device becomes **one** Harmony device. Its entities are merged with a profile keyed on the entity registry's integration (`webostv`, `androidtv_remote`, `androidtv`, `cast`, …), not on the entity ID. The first command wins each canonical name, and a same-named Cast twin is suppressed before the merge. Single entities picked beside whole devices are pushed as their own devices too; a single entity that is already inside a merged device is not sent twice (the hub refuses one entity in two devices).
