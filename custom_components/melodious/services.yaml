@@ -1,0 +1,22 @@
+set_sleep_timer:
+  target:
+    entity:
+      integration: melodious
+      domain: sensor
+      device_class: timestamp
+  fields:
+    minutes:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 240
+          unit_of_measurement: min
+          mode: box
+
+cancel_sleep_timer:
+  target:
+    entity:
+      integration: melodious
+      domain: sensor
+      device_class: timestamp

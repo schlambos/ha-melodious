@@ -196,6 +196,18 @@ class HubClient:
             form.update(status=status, holdId=hold_id or "")
         return await self._request("POST", "/api/ir-send", form=form, timeout=30)
 
+    async def sleep_timer(self) -> dict:
+        """GET /api/sleep-timer: {state: on|off|unknown, remainingSeconds, timerId}."""
+        return await self._request("GET", "/api/sleep-timer")
+
+    async def set_sleep_timer(self, minutes: int) -> dict:
+        """Set (or replace) the hub's sleep timer; the answer is the state read back."""
+        return await self._request("POST", "/api/sleep-timer", {"minutes": minutes})
+
+    async def cancel_sleep_timer(self) -> dict:
+        """Cancel it. DELETE takes a JSON body like the hub's other changes."""
+        return await self._request("DELETE", "/api/sleep-timer", {})
+
     async def commit(self, device_set: dict, dry_run: bool = False) -> dict:
         """Replace the hub's Home Assistant devices. The writer can take up to 45 s."""
         return await self._request("POST", "/api/ha-devices", {**device_set, "dryRun": dry_run}, timeout=120)

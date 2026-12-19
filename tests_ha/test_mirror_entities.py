@@ -377,6 +377,7 @@ class CoordinatorPollingTests(unittest.IsolatedAsyncioTestCase):
             state_version=AsyncMock(side_effect=[(True, "7"), (False, "7")]),
             activity_config=AsyncMock(return_value=CONFIG),
             activity_state=AsyncMock(return_value=self.state),
+            sleep_timer=AsyncMock(return_value={"ok": True, "state": "off"}),
         )
         data = MelodiousCoordinator(SimpleNamespace(), entry(), client)
         first = await data._async_update_data()
@@ -397,6 +398,7 @@ class CoordinatorPollingTests(unittest.IsolatedAsyncioTestCase):
             state_version=AsyncMock(side_effect=[(True, "7"), (True, "8")]),
             activity_config=AsyncMock(return_value=CONFIG),
             activity_state=AsyncMock(return_value=self.state),
+            sleep_timer=AsyncMock(return_value={"ok": True, "state": "off"}),
         )
         data = MelodiousCoordinator(SimpleNamespace(), entry(), client)
         data.data = await data._async_update_data()

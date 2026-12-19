@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .catalogue import Catalogue, current_activity_id
 from .const import DOMAIN
@@ -35,6 +36,10 @@ class MelodiousCoordinator(DataUpdateCoordinator[tuple[Catalogue, str | None]]):
         self._failures = 0
         # The last stateVersion the hub reported; None forces a full read.
         self._state_version: str | None = None
+        # The hub's sleep timer, read when its state version moves (setting,
+        # cancelling and running out all move it). None: not known right now.
+        self.sleep_timer: dict | None = None
+        self.sleep_timer_read_at: datetime | None = None
 
     @property
     def catalogue(self) -> Catalogue:
@@ -62,7 +67,26 @@ class MelodiousCoordinator(DataUpdateCoordinator[tuple[Catalogue, str | None]]):
                 return self.data
             raise UpdateFailed(str(err)) from err
         self._failures = 0
+        await self._async_read_sleep_timer()
         # Only advance after the full read succeeded, so a failed fetch is
         # retried instead of being hidden behind an "unchanged" answer.
         self._state_version = next_version
         return Catalogue.from_config(config), current_activity_id(state)
+
+    async def _async_read_sleep_timer(self) -> None:
+        """Never fails the update: a hub without the route, or one that can't say, is unknown."""
+        try:
+            answer = await self.client.sleep_timer()
+        except HubError:
+            answer = None
+        self._store_sleep_timer(answer)
+
+    def set_sleep_timer(self, answer: dict | None) -> None:
+        """Take the hub's answer to a set or cancel, without waiting for the next poll."""
+        self._store_sleep_timer(answer)
+        self.async_update_listeners()
+
+    def _store_sleep_timer(self, answer: dict | None) -> None:
+        # The hub reports seconds left; the end is that from when it said so.
+        self.sleep_timer = answer
+        self.sleep_timer_read_at = dt_util.utcnow()
