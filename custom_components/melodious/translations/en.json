@@ -40,6 +40,7 @@
         "data": {
           "devices": "Devices (merged into one Harmony device each)",
           "entities": "Single entities",
+          "automation_entities": "Show on remote home controls",
           "edit_mirror_devices": "Mirror hub devices into Home Assistant",
           "edit_theater_links": "Edit LG HDMI device links (display only)"
         }
