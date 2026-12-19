@@ -44,6 +44,21 @@ MAX_INPUTS = 32
 MAX_NAME = 64
 MAX_VALUE = 96
 
+# Entities projected onto screen remotes' native home-control UI
+# (AutomationConfig.json via the hub's haautomation gateway). Follow-up
+# domains (cover, binary_sensor, sensor, scene, script, climate, lock) slot
+# into AUTOMATION_TYPE_MAP and automation_service_call().
+AUTOMATION_DOMAINS: tuple[str, ...] = ("light", "switch", "input_boolean")
+MAX_AUTOMATION_ENTITIES = 128
+AUTOMATION_TYPE_MAP: dict[str, tuple[str, str, bool]] = {
+    "light": ("lamp", "bulb", True),
+    "switch": ("lamp", "plug", False),
+    "input_boolean": ("lamp", "plug", False),
+}
+_DIMMABLE_COLOR_MODES = frozenset({
+    "brightness", "color_temp", "hs", "rgb", "rgbw", "rgbww", "xy", "white",
+})
+
 # These domains expose one action per entity, so the command is named after
 # the entity rather than after the service it calls.
 _LABEL_COMMAND_DOMAINS = frozenset({"button", "input_button", "script", "scene"})
@@ -1684,3 +1699,123 @@ def _attach_theater_links(snapshot: dict, members: list[Entity], links: list[dic
         and re.fullmatch(r"HDMI_[1-9]\d?", str(link.get("port_id", "")))
         and re.fullmatch(r"\d{1,20}", str(link.get("hub_device_id", "")))
     ]
+
+
+def is_dimmable_light(attributes: dict[str, Any]) -> bool:
+    """Return True when a light entity supports brightness control."""
+    modes = attributes.get("supported_color_modes")
+    if isinstance(modes, (list, tuple, set, frozenset)) and modes:
+        return any(mode in _DIMMABLE_COLOR_MODES for mode in modes)
+    brightness = attributes.get("brightness")
+    return isinstance(brightness, (int, float)) and not isinstance(brightness, bool)
+
+
+def brightness_to_254(value: Any) -> int | None:
+    """Scale Home Assistant brightness (0-255) to the remote's 0-254 range."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    clamped = max(0, min(255, int(round(value))))
+    if clamped == 0:
+        return 0
+    return max(1, min(254, int(round(clamped * 254 / 255))))
+
+
+def brightness_from_254(value: Any) -> int | None:
+    """Scale the remote's brightness (0-254) to Home Assistant's 0-255 range."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    clamped = max(0, min(254, int(round(value))))
+    if clamped == 0:
+        return 0
+    return max(1, min(255, int(round(clamped * 255 / 254))))
+
+
+def build_automation_list(
+    entities: list[Entity],
+    previous: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Serialize selected entities for the hub's haautomation writer."""
+    prev_by_entity = {
+        str(item["entity"]): item
+        for item in (previous or [])
+        if isinstance(item, dict) and isinstance(item.get("entity"), str)
+    }
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for entity in sorted(entities, key=lambda e: e.entity_id):
+        if entity.entity_id in seen or not _ENTITY_RE.fullmatch(entity.entity_id):
+            continue
+        mapping = AUTOMATION_TYPE_MAP.get(entity.domain)
+        if mapping is None:
+            continue
+        seen.add(entity.entity_id)
+        stock_type, dev_class, allow_dim = mapping
+        prev = prev_by_entity.get(entity.entity_id)
+        if not entity.available and prev is not None and not entity.attributes.get("supported_color_modes"):
+            dim_level = bool(prev.get("dimLevel")) if allow_dim else False
+        else:
+            dim_level = is_dimmable_light(entity.attributes) if allow_dim else False
+        out.append({
+            "entity": entity.entity_id,
+            "name": clean_label(entity.name or entity.entity_id) or entity.entity_id[:MAX_NAME],
+            "type": stock_type,
+            "class": dev_class,
+            "dimLevel": dim_level,
+            "model": entity.domain,
+        })
+        if len(out) >= MAX_AUTOMATION_ENTITIES:
+            break
+    return out
+
+
+def build_automation_state_map(entities: list[Entity]) -> dict[str, dict[str, Any]]:
+    """Build the compact per-entity automation map for POST /api/ha-state."""
+    out: dict[str, dict[str, Any]] = {}
+    for entity in sorted(entities, key=lambda e: e.entity_id):
+        if entity.entity_id in out or not _ENTITY_RE.fullmatch(entity.entity_id):
+            continue
+        mapping = AUTOMATION_TYPE_MAP.get(entity.domain)
+        if mapping is None:
+            continue
+        if len(out) >= MAX_AUTOMATION_ENTITIES:
+            break
+        if not entity.available or entity.state in (None, "unavailable", "unknown"):
+            out[entity.entity_id] = {"available": False}
+            continue
+        is_on = entity.state == "on"
+        entry: dict[str, Any] = {"on": is_on}
+        if entity.domain == "light" and is_on and is_dimmable_light(entity.attributes):
+            b254 = brightness_to_254(entity.attributes.get("brightness"))
+            if b254 is not None:
+                entry["brightness254"] = b254
+        out[entity.entity_id] = entry
+    return out
+
+
+def automation_service_call(
+    entity_id: str,
+    state: dict[str, Any],
+) -> tuple[str, str, dict[str, Any]] | None:
+    """Translate an automation-set webhook state table into an HA service call."""
+    if not isinstance(state, dict) or not _ENTITY_RE.fullmatch(entity_id):
+        return None
+    domain = entity_id.split(".", 1)[0]
+    if domain not in AUTOMATION_TYPE_MAP:
+        return None
+    if domain == "light":
+        if state.get("on") is False:
+            return ("light", "turn_off", {"entity_id": entity_id})
+        if "brightness" in state:
+            b255 = brightness_from_254(state["brightness"])
+            if b255 is None:
+                return None
+            if b255 == 0:
+                return ("light", "turn_off", {"entity_id": entity_id})
+            return ("light", "turn_on", {"entity_id": entity_id, "brightness": b255})
+        if state.get("on") is True:
+            return ("light", "turn_on", {"entity_id": entity_id})
+        return None
+    if isinstance(state.get("on"), bool):
+        service = "turn_on" if state["on"] else "turn_off"
+        return (domain, service, {"entity_id": entity_id})
+    return None

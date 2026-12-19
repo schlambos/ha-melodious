@@ -18,6 +18,7 @@ from . import hub_client
 from .address import hub_host_port, hubs_match, normalize_hub_address, normalize_hub_id
 from .catalogue import Catalogue
 from .const import (
+    CONF_AUTOMATION_ENTITIES,
     CONF_DEVICES,
     CONF_ENTITIES,
     CONF_HA_URL,
@@ -27,7 +28,7 @@ from .const import (
     DEFAULT_PORT,
     DOMAIN,
 )
-from .devices import SUPPORTED_DOMAINS
+from .devices import AUTOMATION_DOMAINS, SUPPORTED_DOMAINS
 from .hub import HubError, HubRefused, fetch_hub_id
 from .mirror import mirror_picker_options
 
@@ -390,6 +391,19 @@ class MelodiousOptionsFlow(OptionsFlow):
                         exclude_entities=self._own_entities(),
                     )
                 ),
+                vol.Optional(
+                    CONF_AUTOMATION_ENTITIES,
+                    default=defaults.get(
+                        CONF_AUTOMATION_ENTITIES,
+                        self.config_entry.options.get(CONF_AUTOMATION_ENTITIES, []),
+                    ),
+                ): selector.EntitySelector(
+                    selector.EntitySelectorConfig(
+                        domain=list(AUTOMATION_DOMAINS),
+                        multiple=True,
+                        exclude_entities=self._own_entities(),
+                    )
+                ),
             }
         )
 
@@ -397,7 +411,8 @@ class MelodiousOptionsFlow(OptionsFlow):
         if user_input is not None:
             picked_devices = user_input.get(CONF_DEVICES) or []
             picked_entities = user_input.get(CONF_ENTITIES) or []
-            bad = self._loop_labels(picked_devices, picked_entities)
+            picked_automation = user_input.get(CONF_AUTOMATION_ENTITIES) or []
+            bad = self._loop_labels(picked_devices, list(picked_entities) + list(picked_automation))
             if bad:
                 return self.async_show_form(
                     step_id="init",
@@ -408,13 +423,18 @@ class MelodiousOptionsFlow(OptionsFlow):
             # Remember the device pick; the review step expands it.
             self._picked_devices = picked_devices
             self._picked_entities = picked_entities
+            self._picked_automation = picked_automation
             self._edit_theater_links = user_input.get("edit_theater_links", False)
             self._edit_mirror_devices = user_input.get("edit_mirror_devices", False)
             self._mirror_done = False
             self._theater_done = False
             if self._picked_devices:
                 return await self.async_step_review()
-            return await self._finish({CONF_ENTITIES: self._picked_entities, CONF_DEVICES: []})
+            return await self._finish({
+                CONF_ENTITIES: self._picked_entities,
+                CONF_AUTOMATION_ENTITIES: self._picked_automation,
+                CONF_DEVICES: [],
+            })
         return self.async_show_form(step_id="init", data_schema=self._init_schema())
 
     async def async_step_review(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -491,14 +511,23 @@ class MelodiousOptionsFlow(OptionsFlow):
                 [device["device_id"] for device in devices], entities_pick
             )
             if not bad:
+                picked_automation = getattr(
+                    self, "_picked_automation",
+                    self.config_entry.options.get(CONF_AUTOMATION_ENTITIES, []),
+                )
                 # The review's picks ride along until the mirror/theater steps save them.
                 self._pending_options = {**self.config_entry.options,
-                                         CONF_DEVICES: devices, CONF_ENTITIES: entities_pick}
+                                         CONF_DEVICES: devices, CONF_ENTITIES: entities_pick,
+                                         CONF_AUTOMATION_ENTITIES: picked_automation}
                 self._edit_mirror_devices = user_input.get("edit_mirror_devices", False)
                 self._edit_theater_links = user_input.get("edit_theater_links", False)
                 self._mirror_done = False
                 self._theater_done = False
-                return await self._finish({CONF_DEVICES: devices, CONF_ENTITIES: entities_pick})
+                return await self._finish({
+                    CONF_DEVICES: devices,
+                    CONF_ENTITIES: entities_pick,
+                    CONF_AUTOMATION_ENTITIES: picked_automation,
+                })
 
         schema_dict: dict[Any, Any] = {}
         warnings: list[str] = []
@@ -571,7 +600,8 @@ class MelodiousOptionsFlow(OptionsFlow):
         # to the hub and create a command loop.
         bad = self._loop_labels(
             self._pending_options.get(CONF_DEVICES),
-            self._pending_options.get(CONF_ENTITIES),
+            list(self._pending_options.get(CONF_ENTITIES) or [])
+            + list(self._pending_options.get(CONF_AUTOMATION_ENTITIES) or []),
         )
         if bad:
             return self.async_show_form(
