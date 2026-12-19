@@ -81,5 +81,21 @@
       "title": "Two Melodious entries for the same hub",
       "description": "The entries {active} and {passive} both point at the same Melodious hub. Only the older entry ({active}) sends devices and state to the hub; {passive} stays passive so the two cannot overwrite each other's devices. Remove one of the two entries in Settings > Devices & services. If the hub moved to a new address, choose Reconfigure on the entry you keep and give it the new address. Nothing was merged or changed for you."
     }
+  },
+  "services": {
+    "set_sleep_timer": {
+      "name": "Set sleep timer",
+      "description": "Have the hub turn the running activity off after this many minutes. A running timer is replaced. The hub keeps the timer if Home Assistant stops.",
+      "fields": {
+        "minutes": {
+          "name": "Minutes",
+          "description": "From 1 to 240."
+        }
+      }
+    },
+    "cancel_sleep_timer": {
+      "name": "Cancel sleep timer",
+      "description": "Cancel the hub's sleep timer."
+    }
   }
 }
