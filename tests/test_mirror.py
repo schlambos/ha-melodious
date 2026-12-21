@@ -345,5 +345,94 @@ class InputCommandTests(unittest.TestCase):
         )
 
 
+class MediaCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.cat = catalogue.Catalogue.from_config(CONFIG)
+
+    def commands(self, device_id, disabled=None):
+        return mirror.media_commands(self.cat.device_by_id(device_id), disabled)
+
+    def test_a_tv_maps_power_volume_transport_and_resolvable_sources(self):
+        found = self.commands("74521691")
+        self.assertEqual(found.power_on, "PowerOn")
+        self.assertEqual(found.power_off, "PowerOff")
+        self.assertEqual(found.volume_up, "VolumeUp")
+        self.assertEqual(found.volume_down, "VolumeDown")
+        self.assertEqual(found.mute, "Mute")
+        self.assertEqual(found.play, "Play")
+        self.assertEqual(found.pause, "Pause")
+        self.assertEqual(found.stop, "Stop")
+        self.assertIsNone(found.play_pause)
+        self.assertIsNone(found.next_track)
+        self.assertIsNone(found.previous_track)
+        self.assertEqual(
+            found.sources, ("TV", "HDMI 1", "HDMI 2", "HDMI 3", "HDMI 4")
+        )
+
+    def test_an_amplifier_maps_toggle_power_and_track_keys(self):
+        found = self.commands(NAKAMICHI)
+        self.assertEqual(found.power_on, "PowerToggle")
+        self.assertEqual(found.power_off, "PowerToggle")
+        self.assertEqual(found.next_track, "NextTrack")
+        self.assertEqual(found.previous_track, "PreviousTrack")
+        self.assertEqual(found.sources, self.cat.device_by_id(NAKAMICHI).inputs)
+
+    def test_dm_transport_never_maps(self):
+        found = self.commands(HIFI)
+        self.assertEqual(found.power_on, "PowerOn")
+        self.assertEqual(found.volume_up, "VolumeUp")
+        self.assertEqual(found.mute, "Mute")
+        self.assertIsNone(found.play)
+        self.assertIsNone(found.pause)
+        self.assertIsNone(found.stop)
+        self.assertIsNone(found.play_pause)
+        self.assertIsNone(found.next_track)
+        self.assertIsNone(found.previous_track)
+        self.assertEqual(found.sources, self.cat.device_by_id(HIFI).inputs)
+
+    def test_a_device_with_only_volume_and_mute_gets_only_those(self):
+        found = self.commands(TOPING)
+        self.assertIsNone(found.power_on)
+        self.assertIsNone(found.power_off)
+        self.assertEqual(found.volume_up, "VolumeUp")
+        self.assertEqual(found.volume_down, "VolumeDown")
+        self.assertEqual(found.mute, "Mute")
+        self.assertIsNone(found.play)
+        self.assertIsNone(found.next_track)
+        self.assertEqual(found.sources, ())
+
+    def test_an_input_without_a_command_is_not_a_source(self):
+        found = self.commands("66690268")
+        self.assertEqual(found.power_on, "Home")
+        self.assertEqual(found.power_off, "Sleep")
+        self.assertEqual(found.play, "Play")
+        self.assertEqual(found.next_track, "NextTrack")
+        self.assertEqual(found.sources, ())
+
+    def test_disabled_commands_remove_their_features(self):
+        found = self.commands(
+            "74521691",
+            ["PowerOn", "VolumeUp", "mute", "Play", "InputHdmi1"],
+        )
+        self.assertIsNone(found.power_on)
+        self.assertEqual(found.power_off, "PowerOff")
+        self.assertIsNone(found.volume_up)
+        self.assertEqual(found.volume_down, "VolumeDown")
+        self.assertIsNone(found.mute)
+        self.assertIsNone(found.play)
+        self.assertEqual(found.pause, "Pause")
+        self.assertEqual(found.sources, ("TV", "HDMI 2", "HDMI 3", "HDMI 4"))
+
+    def test_play_pause_needs_its_own_command(self):
+        device = catalogue.HubDevice(
+            "7", "Player", ("PlayPause", "VolumeUp"), False
+        )
+        found = mirror.media_commands(device)
+        self.assertEqual(found.play_pause, "PlayPause")
+        self.assertIsNone(found.play)
+        self.assertEqual(found.volume_up, "VolumeUp")
+        self.assertIsNone(found.volume_down)
+
+
 if __name__ == "__main__":
     unittest.main()
