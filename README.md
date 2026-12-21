@@ -178,9 +178,22 @@ Devices that exist only on the hub can be mirrored into Home Assistant as real d
 - **Power is optimistic.** A `switch` exists when the hub reports a power feature. It is on exactly when the device is a member of the running activity and off after PowerOff; `assumed_state` is always true because IR gives no confirmation. Discrete devices send their PowerOn/PowerOff commands, toggle devices send PowerToggle in both directions. Devices with no power feature (the Toping E30) get no switch.
 - **Inputs are optimistic too.** A `select` lists the device's hub inputs and sends the matching `Input<Name>` command. The hub cannot know the real input, so the pick shows after a successful send and resets to unknown when the activity changes. An input with no matching command raises a clear error instead of sending a guess.
 - **Activity membership is diagnostic.** Each mirrored device gets a diagnostic `Activity` sensor: the running activity it belongs to, or `Idle`, with `activity_id` and its role (`VolumeActivityRole`, `DisplayActivityRole`, …).
-- **The hub device gets activity controls.** Alongside the `remote`, it has an activity `select` (activities plus PowerOff), one `button` per activity plus **Power Off**, and an `Activity` sensor whose `members` attribute maps device names to their roles.
+- **The hub device gets activity controls.** Alongside the `remote`, it has a TV `media_player` that follows the running activity (on while an activity runs, off on PowerOff; source lists the activities without PowerOff), an activity `select` (activities plus PowerOff), one `button` per activity plus **Power Off**, and an `Activity` sensor whose `members` attribute maps device names to their roles.
 - **Sleep timer.** The hub device has a `Sleep timer` sensor, the time the hub's own sleep timer turns the running activity off (a timestamp; unknown while none is set, unavailable while the hub can't say). The hub keeps the timer, so it runs with Home Assistant stopped. Two actions on that sensor: `melodious.set_sleep_timer` (`minutes`, 1 to 240; replaces a running timer) and `melodious.cancel_sleep_timer`. They go through the hub's `/api/sleep-timer`, and the hub's refusal (no activity running, no timer to cancel) is shown as the error. A hub without that route shows the sensor as unavailable.
 - **Cheap polling.** The coordinator checks `/api/state?version=` every 5 s and only re-reads the full activity config and state when the hub's state version moves (an activity start or stop).
+
+### Google Home
+
+Activity buttons cannot turn off in Google Home, because Google maps buttons to one-way scenes with no off action. Expose the hub's `media_player` entity instead:
+
+1. Open **Settings → Voice assistants → Google Assistant → Expose** (or your manual `google_assistant` config) and expose the hub's `media_player` entity (on the Melodious hub device itself, for example `media_player.melodious_hub_192_168_0_123`).
+2. Sync devices in Google Home ("Hey Google, sync my devices") so it appears as a TV device.
+3. Put that TV device in the right room and give it the name or alias you want to speak.
+4. Use voice commands on that TV device:
+   - "Turn on `<name>`" starts the last activity, or the first activity if none is remembered.
+   - "Turn off `<name>`" runs Power Off and stops the whole activity.
+   - "Set `<name>` to `<activity name>`" picks a specific activity by source.
+5. Check it in Home Assistant first: turning the hub's `media_player` off there must stop the running activity.
 
 ## Live device state
 
