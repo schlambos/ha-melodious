@@ -1,11 +1,11 @@
-"""Media players for hub devices mirrored into Home Assistant.
+"""Media players for the hub and its mirrored devices.
 
-One entity per mirrored device, grouping the commands that map to media
-player features: power, volume, mute, transport and input selection. The
-hub reports no volume level, mute or playing state for these devices, so
-none is claimed; on/off comes from activity membership and the source is
-the last one picked here, like the power switch and input select beside
-it. Commands with no media player feature stay buttons.
+Each mirrored device gets a media player grouping its power, volume, mute,
+transport and input commands; no volume level, mute or playing state is
+claimed, on/off comes from activity membership, and the source is the last
+one picked here. The hub device itself gets a TV media player whose power
+starts and stops activities (not device power) and whose source list is
+the hub's activities; volume and transport stay out of this first slice.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import logging
 from typing import Any
 
 from homeassistant.components.media_player import (
+    MediaPlayerDeviceClass,
     MediaPlayerEntity,
     MediaPlayerEntityFeature,
     MediaPlayerState,
@@ -22,12 +23,13 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .catalogue import HubDevice, engine_error
+from .catalogue import POWER_OFF, HubDevice, engine_error
 from .const import CONF_MIRROR_DEVICES
 from .coordinator import MelodiousCoordinator
-from .entity import hub_key, mirror_device_info
+from .entity import hub_device_info, hub_key, mirror_device_info
 from .hub import HubError
 from .mirror import (
     MediaCommands,
@@ -37,17 +39,22 @@ from .mirror import (
     mirror_device_config,
     mirrored_devices,
     pushed_device_keys,
+    running_activity,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 PARALLEL_UPDATES = 0
+ATTR_LAST_ACTIVITY = "last_activity"
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator: MelodiousCoordinator = entry.runtime_data.coordinator
+    # Add the hub player immediately, like the remote entity, so it exists
+    # and can restore its last activity even when the hub is unreachable.
+    async_add_entities([HubMediaPlayer(coordinator, entry)])
     added = False
 
     @callback
@@ -254,3 +261,108 @@ class MirrorMediaPlayer(CoordinatorEntity[MelodiousCoordinator], MediaPlayerEnti
             raise HomeAssistantError(
                 f"The hub didn't send {command} to {device.name}: {why}"
             )
+
+
+class HubMediaPlayer(
+    CoordinatorEntity[MelodiousCoordinator], MediaPlayerEntity, RestoreEntity
+):
+    """The hub device as a TV media player following the running activity.
+
+    Power here starts and stops hub activities, unlike MirrorMediaPlayer's
+    per-device power commands. Volume, mute and playback state stay out of
+    this first slice.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = None
+    _attr_device_class = MediaPlayerDeviceClass.TV
+    _attr_assumed_state = True
+    _attr_supported_features = (
+        MediaPlayerEntityFeature.TURN_ON
+        | MediaPlayerEntityFeature.TURN_OFF
+        | MediaPlayerEntityFeature.SELECT_SOURCE
+    )
+
+    def __init__(self, coordinator: MelodiousCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{hub_key(entry)}_media_player"
+        self._attr_device_info = hub_device_info(entry)
+        self._last_activity: str | None = None
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.coordinator.data is not None
+
+    @property
+    def state(self) -> MediaPlayerState:
+        if running_activity(
+            self.coordinator.catalogue, self.coordinator.activity_id
+        ) is not None:
+            return MediaPlayerState.ON
+        return MediaPlayerState.OFF
+
+    @property
+    def source(self) -> str | None:
+        activity = running_activity(
+            self.coordinator.catalogue, self.coordinator.activity_id
+        )
+        return activity.name if activity is not None else None
+
+    @property
+    def source_list(self) -> list[str]:
+        return [activity.name for activity in self.coordinator.catalogue.activities]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {ATTR_LAST_ACTIVITY: self._last_activity}
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if (last := await self.async_get_last_state()) is not None:
+            self._last_activity = last.attributes.get(ATTR_LAST_ACTIVITY)
+        self._remember_activity()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._remember_activity()
+        super()._handle_coordinator_update()
+
+    def _remember_activity(self) -> None:
+        if self.coordinator.data is None:
+            return
+        activity = running_activity(
+            self.coordinator.catalogue, self.coordinator.activity_id
+        )
+        if activity is not None:
+            self._last_activity = activity.name
+
+    async def async_turn_on(self) -> None:
+        catalogue = self.coordinator.catalogue
+        if running_activity(catalogue, self.coordinator.activity_id) is not None:
+            return
+        activity = (
+            catalogue.activity(self._last_activity) if self._last_activity else None
+        )
+        if activity is None and catalogue.activities:
+            activity = catalogue.activities[0]
+        if activity is None:
+            raise HomeAssistantError("The hub has no activities to start")
+        await self._run_activity(activity.id, activity.name)
+
+    async def async_turn_off(self) -> None:
+        await self._run_activity("-1", POWER_OFF)
+
+    async def async_select_source(self, source: str) -> None:
+        activity = self.coordinator.catalogue.activity(source)
+        if activity is None:
+            raise HomeAssistantError(f"The hub has no activity {source!r}")
+        await self._run_activity(activity.id, activity.name)
+
+    async def _run_activity(self, activity_id: str, label: str) -> None:
+        try:
+            await self.coordinator.client.run_activity(activity_id)
+        except HubError as err:
+            raise HomeAssistantError(
+                f"The hub didn't run {label}: {err}"
+            ) from err
+        await self.coordinator.async_request_refresh()

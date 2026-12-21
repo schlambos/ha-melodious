@@ -381,8 +381,9 @@ class MirrorMediaPlayerTests(unittest.IsolatedAsyncioTestCase):
         data.runtime_data = SimpleNamespace(coordinator=coordinator(self.cat))
         added = []
         await media_player.async_setup_entry(None, data, added.extend)
+        mirrors = [entity for entity in added if isinstance(entity, MirrorMediaPlayer)]
         self.assertEqual(
-            sorted(device_info_value(entity.device_info, "name") for entity in added),
+            sorted(device_info_value(entity.device_info, "name") for entity in mirrors),
             ["Google TV", "HiFi", "LG TV", "Nakamichi Amp", "Toping E30"],
         )
 
@@ -439,8 +440,9 @@ class MirrorMediaPlayerTests(unittest.IsolatedAsyncioTestCase):
         data.runtime_data = SimpleNamespace(coordinator=coordinator(self.cat))
         added = []
         await media_player.async_setup_entry(None, data, added.extend)
-        self.assertEqual(len(added), 1)
-        features = added[0].supported_features
+        mirrors = [entity for entity in added if isinstance(entity, MirrorMediaPlayer)]
+        self.assertEqual(len(mirrors), 1)
+        features = mirrors[0].supported_features
         self.assertFalse(features & MediaPlayerEntityFeature.VOLUME_MUTE)
         self.assertFalse(features & MediaPlayerEntityFeature.PLAY)
         self.assertTrue(features & MediaPlayerEntityFeature.PAUSE)
