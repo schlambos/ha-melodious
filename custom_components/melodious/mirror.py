@@ -199,6 +199,70 @@ def input_command(device: HubDevice, input_name: str) -> str | None:
     return resolve_command(device, "Input" + str(input_name).replace(" ", ""))
 
 
+@dataclass(frozen=True)
+class MediaCommands:
+    """The hub commands behind one device's media player features.
+
+    Each field is the hub's own spelling of the command for that feature,
+    or None when the device has no such command or the user disabled it.
+    ``sources`` holds the input names that resolve to an enabled command.
+    """
+
+    power_on: str | None = None
+    power_off: str | None = None
+    volume_up: str | None = None
+    volume_down: str | None = None
+    mute: str | None = None
+    play: str | None = None
+    pause: str | None = None
+    stop: str | None = None
+    play_pause: str | None = None
+    next_track: str | None = None
+    previous_track: str | None = None
+    sources: tuple[str, ...] = ()
+
+
+def media_commands(
+    device: HubDevice, disabled_commands: list[str] | None = None
+) -> MediaCommands:
+    """Resolve a device's media player commands from its enabled commands.
+
+    Power comes from the hub's power feature and everything else from
+    exact command names, so ``Dm*`` transport (a digital media port the
+    hub cannot tie to the active input) never maps. The per-device and
+    per-hub media players share these rules.
+    """
+    enabled: dict[str, str] = {}
+    for command in enabled_commands(device, disabled_commands):
+        enabled.setdefault(command.casefold(), command)
+    disabled = {str(name).casefold() for name in disabled_commands or []}
+
+    def power(command: str | None) -> str | None:
+        if command is None or command.casefold() in disabled:
+            return None
+        return command
+
+    return MediaCommands(
+        power_on=power(device.power_on_command),
+        power_off=power(device.power_off_command),
+        volume_up=enabled.get("volumeup"),
+        volume_down=enabled.get("volumedown"),
+        mute=enabled.get("mute"),
+        play=enabled.get("play"),
+        pause=enabled.get("pause"),
+        stop=enabled.get("stop"),
+        play_pause=enabled.get("playpause"),
+        next_track=enabled.get("nexttrack"),
+        previous_track=enabled.get("previoustrack"),
+        sources=tuple(
+            name
+            for name in device.inputs or ()
+            if (command := input_command(device, name)) is not None
+            and command.casefold() in enabled
+        ),
+    )
+
+
 def activity_options(catalogue: Catalogue) -> list[str]:
     """Activity names plus PowerOff, for the hub device's activity select."""
     return [activity.name for activity in catalogue.activities] + [POWER_OFF]

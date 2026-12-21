@@ -6,14 +6,19 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
 
+from homeassistant.components.media_player import (
+    MediaPlayerEntityFeature,
+    MediaPlayerState,
+)
 from homeassistant.exceptions import HomeAssistantError
 
-from custom_components.melodious import button, select, sensor, switch
+from custom_components.melodious import button, media_player, select, sensor, switch
 from custom_components.melodious.button import HubActivityButton
 from custom_components.melodious.catalogue import Catalogue
 from custom_components.melodious.const import CONF_MIRROR_DEVICES
 from custom_components.melodious.coordinator import MelodiousCoordinator
 from custom_components.melodious.entity import device_info_value
+from custom_components.melodious.media_player import MirrorMediaPlayer
 from custom_components.melodious.select import HubActivitySelect, MirrorInputSelect
 from custom_components.melodious.sensor import HubActivitySensor, MirrorActivitySensor
 from custom_components.melodious.switch import MirrorPowerSwitch
@@ -359,6 +364,171 @@ class ActivitySensorTests(unittest.IsolatedAsyncioTestCase):
             entity.extra_state_attributes,
             {"activity_id": "-1", "members": {}},
         )
+
+
+class MirrorMediaPlayerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.cat = Catalogue.from_config(CONFIG)
+
+    def player(self, device_id, activity_id=None, client=None, disabled=None):
+        return MirrorMediaPlayer(
+            coordinator(self.cat, activity_id, client), entry(),
+            self.cat.device_by_id(device_id), disabled,
+        )
+
+    async def test_setup_creates_one_player_per_mirrored_device(self):
+        data = entry(options=mirror_options(*ALL_DEVICES))
+        data.runtime_data = SimpleNamespace(coordinator=coordinator(self.cat))
+        added = []
+        await media_player.async_setup_entry(None, data, added.extend)
+        self.assertEqual(
+            sorted(device_info_value(entity.device_info, "name") for entity in added),
+            ["Google TV", "HiFi", "LG TV", "Nakamichi Amp", "Toping E30"],
+        )
+
+    async def test_a_tv_gets_the_features_its_commands_support(self):
+        entity = self.player(LG)
+        self.assertEqual(
+            entity.supported_features,
+            MediaPlayerEntityFeature.TURN_ON
+            | MediaPlayerEntityFeature.TURN_OFF
+            | MediaPlayerEntityFeature.VOLUME_STEP
+            | MediaPlayerEntityFeature.VOLUME_MUTE
+            | MediaPlayerEntityFeature.PLAY
+            | MediaPlayerEntityFeature.PAUSE
+            | MediaPlayerEntityFeature.STOP
+            | MediaPlayerEntityFeature.SELECT_SOURCE,
+        )
+        self.assertEqual(
+            entity.source_list, ["TV", "HDMI 1", "HDMI 2", "HDMI 3", "HDMI 4"]
+        )
+        self.assertIsNone(entity.source)
+        self.assertIsNone(entity.volume_level)
+        self.assertIsNone(entity.is_volume_muted)
+
+    async def test_state_is_assumed_from_activity_membership(self):
+        self.assertEqual(self.player(LG, WATCH_TV).state, MediaPlayerState.ON)
+        self.assertEqual(self.player(HIFI, WATCH_TV).state, MediaPlayerState.OFF)
+        self.assertEqual(self.player(LG, "-1").state, MediaPlayerState.OFF)
+        self.assertTrue(self.player(LG, WATCH_TV).assumed_state)
+
+    async def test_a_device_with_only_volume_and_mute_gets_only_those(self):
+        entity = self.player(TOPING)
+        self.assertEqual(
+            entity.supported_features,
+            MediaPlayerEntityFeature.VOLUME_STEP
+            | MediaPlayerEntityFeature.VOLUME_MUTE,
+        )
+        self.assertEqual(entity.source_list, [])
+
+    async def test_dm_transport_never_appears(self):
+        entity = self.player(HIFI)
+        self.assertEqual(
+            entity.supported_features,
+            MediaPlayerEntityFeature.TURN_ON
+            | MediaPlayerEntityFeature.TURN_OFF
+            | MediaPlayerEntityFeature.VOLUME_STEP
+            | MediaPlayerEntityFeature.VOLUME_MUTE
+            | MediaPlayerEntityFeature.SELECT_SOURCE,
+        )
+
+    async def test_a_disabled_command_removes_its_feature(self):
+        data = entry(options={CONF_MIRROR_DEVICES: [
+            {"device_id": LG, "disabled_commands": ["Mute", "Play"]},
+        ]})
+        data.runtime_data = SimpleNamespace(coordinator=coordinator(self.cat))
+        added = []
+        await media_player.async_setup_entry(None, data, added.extend)
+        self.assertEqual(len(added), 1)
+        features = added[0].supported_features
+        self.assertFalse(features & MediaPlayerEntityFeature.VOLUME_MUTE)
+        self.assertFalse(features & MediaPlayerEntityFeature.PLAY)
+        self.assertTrue(features & MediaPlayerEntityFeature.PAUSE)
+
+    async def test_power_volume_and_mute_send_their_commands(self):
+        client = SimpleNamespace(
+            send_command=AsyncMock(return_value={"reply": '{"code":200}'})
+        )
+        entity = self.player(LG, None, client)
+        for call, command in (
+            (entity.async_turn_on, "PowerOn"),
+            (entity.async_turn_off, "PowerOff"),
+            (entity.async_volume_up, "VolumeUp"),
+            (entity.async_volume_down, "VolumeDown"),
+        ):
+            client.send_command.reset_mock()
+            await call()
+            client.send_command.assert_awaited_once_with(LG, command)
+        # The hub's Mute is a toggle: both directions send the same command.
+        for mute in (True, False):
+            client.send_command.reset_mock()
+            await entity.async_mute_volume(mute)
+            client.send_command.assert_awaited_once_with(LG, "Mute")
+
+    async def test_transport_sends_its_commands(self):
+        client = SimpleNamespace(
+            send_command=AsyncMock(return_value={"reply": '{"code":200}'})
+        )
+        entity = self.player(NAKAMICHI, None, client)
+        for call, command in (
+            (entity.async_media_play, "Play"),
+            (entity.async_media_pause, "Pause"),
+            (entity.async_media_stop, "Stop"),
+            (entity.async_media_next_track, "NextTrack"),
+            (entity.async_media_previous_track, "PreviousTrack"),
+        ):
+            client.send_command.reset_mock()
+            await call()
+            client.send_command.assert_awaited_once_with(NAKAMICHI, command)
+
+    async def test_play_pause_sends_its_own_command_where_present(self):
+        client = SimpleNamespace(
+            send_command=AsyncMock(return_value={"reply": '{"code":200}'})
+        )
+        # The fixture's Living Room TV is the one device with a PlayPause.
+        entity = MirrorMediaPlayer(
+            coordinator(self.cat, None, client), entry(),
+            self.cat.device_by_id("91684097"),
+        )
+        await entity.async_media_play_pause()
+        client.send_command.assert_awaited_once_with("91684097", "PlayPause")
+        # Without one, the default applies: not playing, so play.
+        client.send_command.reset_mock()
+        await self.player(LG, None, client).async_media_play_pause()
+        client.send_command.assert_awaited_once_with(LG, "Play")
+
+    async def test_selecting_a_source_sends_and_remembers_it(self):
+        client = SimpleNamespace(
+            send_command=AsyncMock(return_value={"reply": '{"code":200}'})
+        )
+        data = coordinator(self.cat, WATCH_TV, client)
+        entity = MirrorMediaPlayer(data, entry(), self.cat.device_by_id(LG))
+        entity.async_write_ha_state = Mock()
+        await entity.async_select_source("HDMI 1")
+        client.send_command.assert_awaited_once_with(LG, "InputHdmi1")
+        self.assertEqual(entity.source, "HDMI 1")
+        entity._handle_coordinator_update()
+        self.assertEqual(entity.source, "HDMI 1")
+        data.activity_id = MUSIC
+        entity._handle_coordinator_update()
+        self.assertIsNone(entity.source)
+
+    async def test_an_unresolvable_input_is_not_a_source(self):
+        client = SimpleNamespace(send_command=AsyncMock())
+        entity = self.player(LG, None, client)
+        with self.assertRaises(HomeAssistantError):
+            await entity.async_select_source("AV")
+        client.send_command.assert_not_awaited()
+
+    async def test_an_engine_refusal_is_an_error(self):
+        client = SimpleNamespace(
+            send_command=AsyncMock(
+                return_value={"reply": json.dumps({"code": 565, "msg": "no"})}
+            )
+        )
+        entity = self.player(LG, None, client)
+        with self.assertRaises(HomeAssistantError):
+            await entity.async_turn_on()
 
 
 class CoordinatorPollingTests(unittest.IsolatedAsyncioTestCase):

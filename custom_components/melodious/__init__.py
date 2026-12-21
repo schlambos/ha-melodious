@@ -67,6 +67,7 @@ PLATFORMS = [
     Platform.SWITCH,
     Platform.SELECT,
     Platform.SENSOR,
+    Platform.MEDIA_PLAYER,
 ]
 
 type MelodiousConfigEntry = ConfigEntry[MelodiousRuntime]
