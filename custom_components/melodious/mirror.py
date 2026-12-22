@@ -193,9 +193,13 @@ def activity_members(catalogue: Catalogue, activity: HubActivity | None) -> dict
 def input_command(device: HubDevice, input_name: str) -> str | None:
     """The device's command for an input, in the hub's own spelling.
 
-    Input names lose their spaces (``HDMI Arc`` -> ``InputHDMIArc``) and the
+    The hub's own mapping wins when the device has that command. Otherwise
+    input names lose their spaces (``HDMI Arc`` -> ``InputHDMIArc``) and the
     match is case-insensitive because the hub spells it ``InputHdmiArc``.
     """
+    mapped = dict(device.input_commands).get(input_name)
+    if mapped and (command := resolve_command(device, mapped)):
+        return command
     return resolve_command(device, "Input" + str(input_name).replace(" ", ""))
 
 
