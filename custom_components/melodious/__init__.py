@@ -29,6 +29,7 @@ from homeassistant.helpers.storage import Store
 
 from .address import hub_host_port, hubs_match, migrate_hub_entry_data, normalize_hub_id
 from .const import (
+    CONF_AUTOMATION_ENTITIES,
     CONF_DEVICES,
     CONF_ENTITIES,
     CONF_HA_URL,
@@ -47,6 +48,9 @@ from .devices import (
     DeviceGroup,
     Entity,
     allowed_values,
+    automation_service_call,
+    build_automation_list,
+    build_automation_state_map,
     build_combined_set,
     build_device_set,
     build_state_payload,
@@ -182,6 +186,9 @@ class MelodiousRuntime:
         self._last_state_push = 0.0
         self._ha_state_supported: bool | None = None
         self._ha_state_skip_logged = False
+        self._ha_automation_supported: bool | None = None
+        self._ha_automation_skip_logged = False
+        self._allowed_automation: set[str] = set()
         self.coordinator: MelodiousCoordinator | None = None
         # The hub's device-registry id, which mirrored devices link to.
         self.hub_device_id: str | None = None
@@ -235,6 +242,11 @@ class MelodiousRuntime:
     async def async_load(self) -> None:
         self.sent = await self.store.async_load()
         self.allowed = allowed_values(self.sent or {})
+        self._allowed_automation = {
+            str(item["entity"])
+            for item in (self.sent or {}).get("automation", [])
+            if isinstance(item, dict) and isinstance(item.get("entity"), str)
+        }
 
     async def _async_other_hub_id(self, entry: ConfigEntry) -> str | None:
         """Another entry's Hub ID: its runtime's cache, else ask its hub."""
@@ -519,6 +531,32 @@ class MelodiousRuntime:
             if item.get("device_id") and item.get("power_entity")
         }
 
+    def automation_entity_ids(self) -> list[str]:
+        raw = self.entry.options.get(CONF_AUTOMATION_ENTITIES) or []
+        return sorted({str(eid) for eid in raw if isinstance(eid, str) and "." in eid})
+
+    def automation_entities(self, extra_ids: set[str] | None = None) -> list[Entity]:
+        ids = sorted(set(self.automation_entity_ids()) | (extra_ids or set()))
+        out = []
+        for entity_id in ids:
+            state = self.hass.states.get(entity_id)
+            if state is None:
+                out.append(Entity(entity_id, self._last_known_name(entity_id) or entity_id,
+                                  available=False, state=STATE_UNAVAILABLE))
+                continue
+            name = state.name
+            if state.state == STATE_UNAVAILABLE and (not name or name == entity_id):
+                name = self._last_known_name(entity_id) or name
+            out.append(Entity(
+                entity_id,
+                name,
+                available=state.state != STATE_UNAVAILABLE,
+                supported_features=int(state.attributes.get("supported_features") or 0),
+                attributes=dict(state.attributes),
+                state=state.state,
+            ))
+        return out
+
     def _build(self, warnings: list[str] | None = None) -> dict:
         previous = self._previous()
         groups = self.groups()
@@ -531,6 +569,22 @@ class MelodiousRuntime:
             return device_set
         return build_device_set(self.webhook_url, self.entities(), previous, self.taken_names)
 
+    def _attach_automation(self, device_set: dict, supported: bool | None) -> dict:
+        auto_ids = self.automation_entity_ids()
+        had_auto = bool((self.sent or {}).get("automation"))
+        if supported and (auto_ids or had_auto):
+            device_set["automation"] = build_automation_list(
+                self.automation_entities(),
+                previous=(self.sent or {}).get("automation"),
+            )
+        elif supported is False and auto_ids and not self._ha_automation_skip_logged:
+            self._ha_automation_skip_logged = True
+            _LOGGER.warning(
+                "Hub does not advertise ha-automation in /api/version; "
+                "update Melodious on the hub to show Home Assistant entities on screen remotes"
+            )
+        return device_set
+
     def _refused_recently(self, device_set: dict) -> bool:
         return device_set == self._refused and \
             time.monotonic() - self._refused_at < REFUSED_RETRY_SECONDS
@@ -539,7 +593,9 @@ class MelodiousRuntime:
     def _schedule_push_if_changed(self) -> None:
         if self._passive or self._timer is not None or self.sent is None:
             return
-        device_set = self._build()
+        device_set = self._attach_automation(
+            self._build(), self._ha_automation_supported
+        )
         if device_set != self.sent and not self._refused_recently(device_set):
             self._timer = async_call_later(self.hass, PUSH_DELAY_SECONDS, self._timer_fired)
 
@@ -566,8 +622,10 @@ class MelodiousRuntime:
                 try:
                     features = await self.client.features()
                     self._ha_state_supported = "ha-state" in features
+                    self._ha_automation_supported = "ha-automation" in features
                 except HubError:
                     features = {"ha-devices-v2"} if groups else set()
+                    self._ha_automation_supported = False
                 if groups:
                     if "ha-devices-v2" not in features:
                         persistent_notification.async_create(
@@ -586,9 +644,10 @@ class MelodiousRuntime:
                         device_set = self._build(warnings)
                 else:
                     device_set = self._build(warnings)
+                self._attach_automation(device_set, bool(self._ha_automation_supported))
                 for warning in warnings:
                     _LOGGER.warning("Home Assistant device trimmed: %s", warning)
-                if self.sent is None and not device_set["devices"]:
+                if self.sent is None and not device_set["devices"] and not device_set.get("automation"):
                     # A new entry, nothing picked yet: removing and re-adding
                     # the integration lands here. The hub treats a set as the
                     # whole list and deletes every Home Assistant device an
@@ -641,6 +700,15 @@ class MelodiousRuntime:
             self.sent = device_set
             self._refused = None
             self.allowed = allowed_values(device_set)
+            self._allowed_automation = {
+                str(item["entity"])
+                for item in device_set.get("automation") or []
+                if isinstance(item, dict) and isinstance(item.get("entity"), str)
+            }
+            auto_reply = result.get("automation") if isinstance(result.get("automation"), dict) else {}
+            for item in auto_reply.get("retained") or []:
+                if isinstance(item, dict) and isinstance(item.get("entity"), str):
+                    self._allowed_automation.add(item["entity"])
             await self.store.async_save(device_set)
             persistent_notification.async_dismiss(self.hass, f"{DOMAIN}_{self.entry.entry_id}")
             retained = [item for item in (result.get("retained") or []) if isinstance(item, dict)]
@@ -770,6 +838,7 @@ class MelodiousRuntime:
             if self._ha_state_supported is None:
                 features = await self.client.features()
                 self._ha_state_supported = "ha-state" in features
+                self._ha_automation_supported = "ha-automation" in features
             if not self._ha_state_supported:
                 if not self._ha_state_skip_logged:
                     self._ha_state_skip_logged = True
@@ -780,6 +849,12 @@ class MelodiousRuntime:
                 self.groups(), self.entities(), self.sent, self._state_seq, int(time.time()),
                 self.entry.options.get(CONF_THEATER_LINKS),
             )
+            if self._ha_automation_supported and (
+                self.automation_entity_ids() or self._allowed_automation
+            ):
+                payload["automation"] = build_automation_state_map(
+                    self.automation_entities(extra_ids=self._allowed_automation)
+                )
             self._last_state_push = time.monotonic()
             try:
                 await self.client.push_state(payload)
@@ -888,6 +963,56 @@ class MelodiousRuntime:
 
         self.entry.async_create_background_task(self.hass, execute_service(), f"{DOMAIN} command")
 
+    @callback
+    def run_automation(self, entity_id: str, state: Any) -> None:
+        """Apply one automation-set webhook call without blocking the HTTP reply."""
+        if self._passive:
+            _LOGGER.warning(
+                "Ignoring automation-set for %s: this entry is passive because another "
+                "Melodious entry already serves this hub",
+                self.log_safe(entity_id))
+            return
+        if entity_id not in self._allowed_automation:
+            _LOGGER.warning(
+                "Ignoring automation-set for %s: not projected by Melodious",
+                self.log_safe(entity_id))
+            return
+        call = automation_service_call(entity_id, state)
+        if call is None:
+            _LOGGER.warning(
+                "Ignoring automation-set for %s: unsupported state %s",
+                self.log_safe(entity_id), self.log_safe(repr(state)))
+            return
+        domain, service, data = call
+        ha_state = self.hass.states.get(entity_id)
+        name = ha_state.name if ha_state else entity_id
+        _LOGGER.info("Remote set %s: %s.%s %s", entity_id, domain, service, data)
+        self.hass.bus.async_fire(
+            "melodious.command_received",
+            {
+                "hub": self.entry.data.get("host"),
+                "device": name,
+                "device_key": entity_id,
+                "entity_id": entity_id,
+                "command": "automation-set",
+                "action": service,
+                "value": state,
+            },
+        )
+
+        async def execute_service() -> None:
+            try:
+                await self.hass.services.async_call(domain, service, data, blocking=False)
+            except Exception:
+                _LOGGER.error(
+                    "Remote automation-set for %s failed as %s.%s", entity_id, domain, service,
+                    exc_info=True,
+                )
+
+        self.entry.async_create_background_task(
+            self.hass, execute_service(), f"{DOMAIN} automation command"
+        )
+
 
 async def async_setup_entry(hass: HomeAssistant, entry: MelodiousConfigEntry) -> bool:
     from homeassistant.helpers import device_registry as dr
@@ -916,7 +1041,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: MelodiousConfigEntry) ->
             body = await request.json()
         except ValueError:
             body = None
-        if isinstance(body, dict) and (body.get("device") or body.get("command")):
+        if isinstance(body, dict) and body.get("command") == "automation-set":
+            runtime.run_automation(str(body.get("device", "")), body.get("state"))
+        elif isinstance(body, dict) and (body.get("device") or body.get("command")):
             runtime.run(str(body.get("device", "")), str(body.get("command", "")))
         elif isinstance(body, dict):
             _LOGGER.warning(
@@ -937,6 +1064,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MelodiousConfigEntry) ->
     entry.async_on_unload(runtime._cancel_state_timer)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     tracked = set(entry.options.get(CONF_ENTITIES, []))
+    tracked.update(runtime.automation_entity_ids())
     for group in runtime.groups():
         tracked.update(member.entity_id for member in group.entities)
     entry.async_on_unload(
