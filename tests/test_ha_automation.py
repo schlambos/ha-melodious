@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import sys
 import unittest
 
 DEVICES_PATH = Path(__file__).resolve().parents[1] / "custom_components" / "melodious" / "devices.py"
 SPEC = importlib.util.spec_from_file_location("melodious_devices_auto", DEVICES_PATH)
 assert SPEC and SPEC.loader
 devices = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = devices
 SPEC.loader.exec_module(devices)
 
 
