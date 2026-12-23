@@ -1,5 +1,6 @@
 """HA 2026.1.2 runtime tests for Phase 2's power, input and activity entities."""
 
+from copy import deepcopy
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from custom_components.melodious.catalogue import Catalogue
 from custom_components.melodious.const import CONF_MIRROR_DEVICES
 from custom_components.melodious.coordinator import MelodiousCoordinator
 from custom_components.melodious.entity import device_info_value
+from custom_components.melodious.hub import HubError
 from custom_components.melodious.media_player import MirrorMediaPlayer
 from custom_components.melodious.select import HubActivitySelect, MirrorInputSelect
 from custom_components.melodious.sensor import HubActivitySensor, MirrorActivitySensor
@@ -531,6 +533,140 @@ class MirrorMediaPlayerTests(unittest.IsolatedAsyncioTestCase):
         entity = self.player(LG, None, client)
         with self.assertRaises(HomeAssistantError):
             await entity.async_turn_on()
+
+
+# The command behind each LG input in the hub's own record. CONFIG leaves the
+# Actions out, so these tests put them back on a copy of it.
+LG_COMMANDS = {
+    "TV": "InputTv",
+    "AV": "InputAv1",
+    "Component": "InputComponent1",
+    "HDMI 1": "InputHdmi1",
+    "HDMI 2": "InputHdmi2",
+    "HDMI 3": "InputHdmi3",
+    "HDMI 4": "InputHdmi4",
+    "Smart TV": "Home",
+    "Amazon": "Amazon",
+    "Netflix": "Netflix",
+}
+
+
+def press(command, **fields):
+    """One key press in the hub's action shape."""
+    return {
+        "__type": "IRPressAction", "IRCommandName": command, "Order": 0,
+        "Duration": None, "ActionId": 0, **fields,
+    }
+
+
+class MappedInputTests(unittest.IsolatedAsyncioTestCase):
+    """The hub's input commands, from its answers through to the send."""
+
+    async def setup_lg(self, actions, disabled=(), extra_commands=()):
+        """The LG's player and Input select, set up from a fake hub."""
+        config = deepcopy(CONFIG)
+        lg = next(
+            item for item in config["deviceList"]["DevicesWithFeatures"]
+            if str(item["Device"]["Id-"]) == LG
+        )
+        lg["Commands"].extend({"Name": name} for name in extra_commands)
+        for feature in lg["DeviceFeatures"]:
+            for item in feature.get("Inputs", []):
+                if item["InputName"] in actions:
+                    item["Actions"] = actions[item["InputName"]]
+        state = {"reply": json.dumps({"code": 200, "data": {"result": WATCH_TV}})}
+        self.hub = SimpleNamespace(
+            state_version=AsyncMock(return_value=(True, "7")),
+            activity_config=AsyncMock(return_value=config),
+            activity_state=AsyncMock(return_value=state),
+            sleep_timer=AsyncMock(return_value={"ok": True, "state": "off"}),
+            send_command=AsyncMock(return_value={"reply": '{"code":200}'}),
+        )
+        data = entry(options={CONF_MIRROR_DEVICES: [
+            {"device_id": LG, "disabled_commands": list(disabled)},
+        ]})
+        poll = MelodiousCoordinator(SimpleNamespace(), data, self.hub)
+        poll.data = await poll._async_update_data()
+        data.runtime_data = SimpleNamespace(coordinator=poll)
+        added = []
+        await media_player.async_setup_entry(None, data, added.extend)
+        await select.async_setup_entry(None, data, added.extend)
+        self.player = next(e for e in added if isinstance(e, MirrorMediaPlayer))
+        self.select = next(e for e in added if isinstance(e, MirrorInputSelect))
+        self.player.async_write_ha_state = Mock()
+        self.select.async_write_ha_state = Mock()
+
+    def picks(self):
+        """Each entity's way to pick an input, and to read the pick back."""
+        return (
+            (self.player.async_select_source, lambda: self.player.source),
+            (self.select.async_select_option, lambda: self.select.current_option),
+        )
+
+    async def assert_sends(self, name, command):
+        for pick, picked in self.picks():
+            self.hub.send_command.reset_mock()
+            await pick(name)
+            self.hub.send_command.assert_awaited_once_with(LG, command)
+            self.assertEqual(picked(), name)
+
+    async def test_every_mapped_input_sends_its_command_once(self):
+        await self.setup_lg(
+            {name: [press(command)] for name, command in LG_COMMANDS.items()}
+        )
+        self.assertEqual(self.player.source_list, list(LG_COMMANDS))
+        self.assertEqual(self.select.options, list(LG_COMMANDS))
+        for name, command in LG_COMMANDS.items():
+            with self.subTest(name=name):
+                await self.assert_sends(name, command)
+
+    async def test_a_mapping_wins_over_a_conflicting_name(self):
+        await self.setup_lg({"HDMI 1": [press("InputHdmi3")]})
+        await self.assert_sends("HDMI 1", "InputHdmi3")
+
+    async def test_without_one_plain_press_only_the_name_rule_sends(self):
+        wait = {"__type": "IRDelayAction", "Delay": 1000, "Order": 1, "ActionId": 3}
+        for actions in (
+            None,
+            [{"IRCommandName": "Netflix"}],
+            [press("NotOnThisTv")],
+            [press("Netflix"), press("OK", Order=2), wait],
+            [press("Netflix", Duration=1500)],
+        ):
+            with self.subTest(actions=actions):
+                await self.setup_lg({"HDMI 1": actions, "Netflix": actions})
+                self.assertNotIn("Netflix", self.player.source_list)
+                await self.assert_sends("HDMI 1", "InputHdmi1")
+                self.hub.send_command.reset_mock()
+                for pick, picked in self.picks():
+                    with self.assertRaises(HomeAssistantError):
+                        await pick("Netflix")
+                    self.assertEqual(picked(), "HDMI 1")
+                self.hub.send_command.assert_not_awaited()
+
+    async def test_a_disabled_mapped_command_is_not_a_source(self):
+        await self.setup_lg(
+            {"Netflix": [press("Netflix")]}, ["Netflix"], ["InputNetflix"]
+        )
+        self.assertNotIn("Netflix", self.player.source_list)
+        with self.assertRaises(HomeAssistantError):
+            await self.player.async_select_source("Netflix")
+        self.hub.send_command.assert_not_awaited()
+
+    async def test_a_failed_send_keeps_the_last_pick(self):
+        await self.setup_lg({"Netflix": [press("Netflix")]})
+        await self.assert_sends("HDMI 1", "InputHdmi1")
+        for failure in (
+            {"return_value": {"reply": json.dumps({"code": 565, "msg": "no"})}},
+            {"side_effect": HubError("could not reach the hub")},
+        ):
+            for pick, picked in self.picks():
+                with self.subTest(failure=failure, pick=pick.__name__):
+                    self.hub.send_command = AsyncMock(**failure)
+                    with self.assertRaises(HomeAssistantError):
+                        await pick("Netflix")
+                    self.hub.send_command.assert_awaited_once_with(LG, "Netflix")
+                    self.assertEqual(picked(), "HDMI 1")
 
 
 class CoordinatorPollingTests(unittest.IsolatedAsyncioTestCase):

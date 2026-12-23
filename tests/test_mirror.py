@@ -9,6 +9,7 @@ import json
 import sys
 import types
 import unittest
+from copy import deepcopy
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -432,6 +433,145 @@ class MediaCommandTests(unittest.TestCase):
         self.assertIsNone(found.play)
         self.assertEqual(found.volume_up, "VolumeUp")
         self.assertIsNone(found.volume_down)
+
+
+LG = "74521691"
+# The command behind each LG input in the hub's own record. CONFIG leaves the
+# Actions out, so these tests put them back on a copy of it.
+LG_COMMANDS = {
+    "TV": "InputTv",
+    "AV": "InputAv1",
+    "Component": "InputComponent1",
+    "HDMI 1": "InputHdmi1",
+    "HDMI 2": "InputHdmi2",
+    "HDMI 3": "InputHdmi3",
+    "HDMI 4": "InputHdmi4",
+    "Smart TV": "Home",
+    "Amazon": "Amazon",
+    "Netflix": "Netflix",
+}
+WAIT = {"__type": "IRDelayAction", "Delay": 1000, "Order": 1, "ActionId": 3}
+STATE = {
+    "__type": "IRDevAction", "DevActionType": 2, "StateName": "InputType",
+    "StateValue": "HDMI1", "Order": 0, "ActionId": 1,
+}
+
+
+def press(command, **fields):
+    """One key press in the hub's action shape."""
+    return {
+        "__type": "IRPressAction", "IRCommandName": command, "Order": 0,
+        "Duration": None, "ActionId": 0, **fields,
+    }
+
+
+def lg_tv(actions, extra_commands=(), **feature):
+    """The LG as parsed from CONFIG with these Actions on its inputs."""
+    config = deepcopy(CONFIG)
+    entry = next(
+        item for item in config["deviceList"]["DevicesWithFeatures"]
+        if str(item["Device"]["Id-"]) == LG
+    )
+    entry["Commands"].extend({"Name": name} for name in extra_commands)
+    inputs = next(
+        item for item in entry["DeviceFeatures"] if item["__type"] == "InputFeature"
+    )
+    inputs.update(feature)
+    for item in inputs["Inputs"]:
+        if item["InputName"] in actions:
+            item["Actions"] = actions[item["InputName"]]
+    return catalogue.Catalogue.from_config(config).device_by_id(LG)
+
+
+class InputMappingTests(unittest.TestCase):
+    """The hub's own command for an input comes before the name rule."""
+
+    def assert_only_the_name_rule(self, tv):
+        self.assertEqual(mirror.input_command(tv, "HDMI 1"), "InputHdmi1")
+        # The TV has a Netflix command, but no InputNetflix to guess.
+        self.assertIsNone(mirror.input_command(tv, "Netflix"))
+        self.assertNotIn("Netflix", mirror.media_commands(tv).sources)
+
+    def test_every_mapped_input_resolves_in_the_hubs_order(self):
+        tv = lg_tv({name: [press(command)] for name, command in LG_COMMANDS.items()})
+        self.assertEqual(tv.inputs, tuple(LG_COMMANDS))
+        self.assertEqual(mirror.media_commands(tv).sources, tuple(LG_COMMANDS))
+        self.assertEqual(
+            {name: mirror.input_command(tv, name) for name in tv.inputs}, LG_COMMANDS
+        )
+        hash(tv)  # The device model stays immutable.
+
+    def test_a_mapping_wins_over_a_conflicting_name(self):
+        tv = lg_tv({"HDMI 1": [press("InputHdmi3")]})
+        self.assertEqual(mirror.input_command(tv, "HDMI 1"), "InputHdmi3")
+        self.assertEqual(mirror.input_command(tv, "HDMI 2"), "InputHdmi2")
+
+    def test_a_mapped_command_gets_the_devices_own_spelling(self):
+        tv = lg_tv({"Netflix": [press("NETFLIX")]})
+        self.assertEqual(mirror.input_command(tv, "Netflix"), "Netflix")
+
+    def test_a_zero_duration_is_still_one_plain_press(self):
+        tv = lg_tv({"Netflix": [press("Netflix", Order=1, Duration=0)]})
+        self.assertEqual(mirror.input_command(tv, "Netflix"), "Netflix")
+
+    def test_a_missing_or_malformed_mapping_leaves_the_name_rule(self):
+        for actions in (
+            None, [], {}, "Netflix", 1, [None], ["Netflix"], [[]], [{}],
+            [{"IRCommandName": "Netflix"}],
+            [press(None)], [press("")], [press(["Netflix"])],
+            # The TV has a command named 1; a number is not its name.
+            [press(1)],
+            [press("NotOnThisTv")],
+        ):
+            with self.subTest(actions=actions):
+                self.assert_only_the_name_rule(
+                    lg_tv({"HDMI 1": actions, "Netflix": actions})
+                )
+
+    def test_null_input_entries_have_no_mapping(self):
+        config = {"deviceList": {"DevicesWithFeatures": [{
+            "Device": {"Id-": 1, "Name": "Inputs"},
+            "DeviceFeatures": [{"__type": "InputFeature", "Inputs": [
+                None, {"Actions": [press("Home")]},
+                {"InputName": None, "Actions": [press("Home")]},
+                {"InputName": "Smart TV", "Actions": [press("Home")]},
+            ]}],
+            "Commands": [{"Name": "Home"}],
+        }]}}
+        device = catalogue.Catalogue.from_config(config).device_by_id("1")
+        self.assertEqual(device.inputs, ("Smart TV",))
+        self.assertEqual(device.input_commands, (("Smart TV", "Home"),))
+
+    def test_a_sequence_or_timed_action_is_never_cut_down_to_one_key(self):
+        for actions in (
+            [press("Netflix"), press("OK", Order=1)],
+            # How the hub stores a receiver's AM input: the wait comes last.
+            [press("Netflix"), press("OK", Order=2), WAIT],
+            [press("Netflix"), WAIT],
+            [press("Netflix", Duration=1500)],
+            [press("Netflix", __type="IRHoldAction")],
+            [WAIT],
+            [STATE],
+            [STATE, STATE],
+        ):
+            with self.subTest(actions=actions):
+                self.assert_only_the_name_rule(
+                    lg_tv({"HDMI 1": actions, "Netflix": actions})
+                )
+
+    def test_actions_around_every_input_make_each_one_a_sequence(self):
+        # A menu TV: open the menu, press the input's digit, confirm.
+        digits = {"HDMI 1": [press("1")], "Netflix": [press("5")]}
+        for around in ("StartActions", "FinishActions"):
+            with self.subTest(around=around):
+                self.assert_only_the_name_rule(
+                    lg_tv(digits, **{around: [press("OK")]})
+                )
+
+    def test_a_disabled_mapped_command_is_not_a_source_by_another_name(self):
+        tv = lg_tv({"Netflix": [press("Netflix")]}, extra_commands=["InputNetflix"])
+        self.assertIn("Netflix", mirror.media_commands(tv).sources)
+        self.assertNotIn("Netflix", mirror.media_commands(tv, ["netflix"]).sources)
 
 
 if __name__ == "__main__":

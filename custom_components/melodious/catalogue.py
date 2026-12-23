@@ -35,6 +35,8 @@ class HubDevice:
     power_off_command: str | None = None
     # DeviceFeatures.InputFeature names, or None when the device has none.
     inputs: tuple[str, ...] | None = None
+    # (input name, command) pairs for inputs the hub selects with one press.
+    input_commands: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -108,6 +110,7 @@ class Catalogue:
                 power_on_command=power_on,
                 power_off_command=power_off,
                 inputs=_input_names(features),
+                input_commands=_input_commands(features),
             ))
         activities = []
         for activity in (config.get("activityList") or {}).get("Activities") or []:
@@ -200,6 +203,42 @@ def _input_names(features: list) -> tuple[str, ...] | None:
         if isinstance(item, dict) and item.get("InputName")
     )
     return names or None
+
+
+def _single_press(actions) -> str | None:
+    """The command when actions is one plain press, or None.
+
+    A sequence, a wait or a hold is never cut down to its first key.
+    """
+    if not isinstance(actions, list) or len(actions) != 1:
+        return None
+    action = actions[0]
+    if (
+        not isinstance(action, dict)
+        or action.get("__type") != "IRPressAction"
+        or action.get("Duration")
+    ):
+        return None
+    command = action.get("IRCommandName")
+    return command if isinstance(command, str) else None
+
+
+def _input_commands(features: list) -> tuple[tuple[str, str], ...]:
+    """(input name, command) for each input the hub selects with one press."""
+    feature = next(
+        (f for f in features
+         if isinstance(f, dict) and f.get("__type") == "InputFeature"),
+        {},
+    )
+    # The hub plays these around every input, which makes each one a sequence.
+    if feature.get("StartActions") or feature.get("FinishActions"):
+        return ()
+    return tuple(
+        (str(item["InputName"]), command)
+        for item in feature.get("Inputs") or []
+        if isinstance(item, dict) and item.get("InputName")
+        and (command := _single_press(item.get("Actions")))
+    )
 
 
 def extract_state_version(reply) -> str | None:
