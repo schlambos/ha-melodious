@@ -228,6 +228,36 @@ class ServiceCallTests(unittest.TestCase):
                          ("light", "turn_on", {"entity_id": "light.desk", "brightness_step_pct": -10}))
         self.assertEqual(call("script.movie", "turn_on")[1], "turn_on")
 
+    def test_dimming_a_light_that_is_on_stops_at_one_percent(self):
+        # #63: a step that reaches 0 turns the light off, so a light that is
+        # on gets the level itself. HA reports an unknown level as None.
+        for attributes, pct in (
+            ({"brightness": 255}, 90), ({"brightness": 128}, 40), ({"brightness": 28}, 1),
+            ({"brightness": 26}, 1), ({"brightness": 3}, 1), ({"brightness": 0}, 1),
+            ({"brightness": None}, 1), ({}, 1),
+        ):
+            with self.subTest(attributes=attributes):
+                self.assertEqual(
+                    devices.service_call("light.desk", "brightness_down", attributes, state_str="on"),
+                    ("light", "turn_on", {"entity_id": "light.desk", "brightness_pct": pct}))
+
+    def test_dimming_a_light_that_is_not_on_keeps_the_step(self):
+        for state in ("off", "unknown", "unavailable", None):
+            with self.subTest(state=state):
+                self.assertEqual(
+                    devices.service_call("light.desk", "brightness_down", {"brightness": 128}, state_str=state),
+                    ("light", "turn_on", {"entity_id": "light.desk", "brightness_step_pct": -10}))
+
+    def test_other_light_commands_are_unchanged_while_on(self):
+        for action, service, data in (
+            ("turn_on", "turn_on", {}), ("turn_off", "turn_off", {}), ("toggle", "toggle", {}),
+            ("brightness_up", "turn_on", {"brightness_step_pct": 10}),
+        ):
+            with self.subTest(action=action):
+                self.assertEqual(
+                    devices.service_call("light.desk", action, {"brightness": 26}, state_str="on"),
+                    ("light", service, {"entity_id": "light.desk", **data}))
+
     def test_anything_else_is_refused(self):
         call = devices.service_call
         self.assertIsNone(call("media_player.tv", "volume_up:5"))
