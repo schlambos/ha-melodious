@@ -119,6 +119,33 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services.async_call.assert_awaited_once_with(
             "webostv", "button", {"entity_id": ENTITY, "button": "POWER"}, blocking=False)
 
+    async def test_brightness_down_sends_a_lit_light_a_level_not_a_step(self):
+        # #63: a step that reaches 0 turns the light off. At 128 a step would
+        # be safe on its own, but a held button can queue several of them.
+        light = "light.desk"
+        single = {"entity": light, "commands": [
+            {"name": "BrightnessDown", "value": "brightness_down"}]}
+        merged = {"key": ENTITY, "entities": [{"alias": light, "entity": light}], "commands": [
+            {"name": "BrightnessDown", "value": f"{light}:brightness_down"}]}
+        for key, device in ((light, single), (ENTITY, merged)):
+            value = device["commands"][0]["value"]
+            self.runtime.sent = {"devices": [device]}
+            self.runtime.allowed = {key: {value}}
+            for state, brightness, data in (
+                ("on", 26, {"brightness_pct": 1}),
+                ("on", 128, {"brightness_pct": 40}),
+                ("off", None, {"brightness_step_pct": -10}),
+            ):
+                with self.subTest(device=key, state=state, brightness=brightness):
+                    self.hass.states.get.return_value = SimpleNamespace(
+                        state=state, attributes={"brightness": brightness})
+                    self.hass.services.async_call.reset_mock()
+                    self.runtime.run(key, value)
+                    await asyncio.gather(*self.tasks)
+                    self.tasks.clear()
+                    self.hass.services.async_call.assert_awaited_once_with(
+                        "light", "turn_on", {"entity_id": light, **data}, blocking=False)
+
     async def test_webos_input_skipped_when_fresh_theater_is_on_that_port(self):
         value = f"{ENTITY}:webos_input:HDMI_1"
         self._allow(value, "Input HDMI 1")

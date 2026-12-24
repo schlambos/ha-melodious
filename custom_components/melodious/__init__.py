@@ -916,7 +916,7 @@ class MelodiousRuntime:
             ] if e.entity_id == entity_id),
             None,
         )
-        call = service_call(entity_id, action, attributes, platform)
+        call = service_call(entity_id, action, attributes, platform, state.state if state else None)
         if call is None:
             _LOGGER.warning("Ignoring %s for %s: no service for it", value, entity_id)
             return

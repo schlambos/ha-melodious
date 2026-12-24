@@ -1363,7 +1363,7 @@ def resolve_v2_command(
 
 def service_call(
     entity_id: str, value: str, attributes: dict[str, Any] | None = None,
-    platform: str | None = None,
+    platform: str | None = None, state_str: str | None = None,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """(domain, service, data) for one webhook call, or None if it isn't one we run."""
     domain = entity_id.split(".", 1)[0]
@@ -1391,6 +1391,11 @@ def service_call(
     if not known or argument:
         return None
     service, data = known
+    if domain == "light" and action == "brightness_down" and state_str == "on":
+        # HA turns a light off when a step reaches 0, and steps from a held
+        # button can queue past a check made here. Send the level itself.
+        level = round(((attributes or {}).get("brightness") or 0) / 255 * 100)
+        data = {"brightness_pct": max(1, level + data["brightness_step_pct"])}
     return domain, service, {**target, **data}
 
 
